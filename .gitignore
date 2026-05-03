@@ -1,0 +1,6 @@
+.tmp/
+show-master
+test_bin
+*.o
+*.gcda
+*.gcno
