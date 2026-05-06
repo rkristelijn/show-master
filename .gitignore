@@ -1,6 +1,9 @@
 .tmp/
 show-master
+show-master-tui
 test_bin
 *.o
 *.gcda
 *.gcno
+music/
+cpm

@@ -4,15 +4,13 @@
 
 namespace show_master {
 
-/**
- * @brief Represents a single audio track with analysis metadata.
- */
 struct Track {
   std::string path;
   std::string title;
   float bpm = 0.0f;
-  std::string key;       // e.g. "Am", "C", "F#m"
+  std::string key;
   float duration_sec = 0.0f;
+  float first_beat_sec = 0.0f;  // position of first downbeat
 
   Track() = default;
   Track(const std::string& p, const std::string& t, float b, const std::string& k, float d)

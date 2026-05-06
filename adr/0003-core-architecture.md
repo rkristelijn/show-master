@@ -1,39 +1,49 @@
-# ADR 0003: Core Architecture - MVP Roadmap
+# ADR 0003: Core Architecture — MVP Roadmap
 
 ## Status
 
-Proposed
+Decided
 
 ## Context
 
-The project is large and complex (Audio + DMX + Hardware). We need an incremental approach to avoid "scope creep" and ensure we deliver a working product early.
+The project is large and complex. We follow a phased approach where each phase delivers a working product.
 
-## Decision Drivers
+## Phases
 
-- **Iterative Delivery**: Moving from a simple player to an autonomous DJ.
-- **Modularity**: Ability to swap the audio engine or hardware interface without rewriting the core logic.
+### Phase 1: Basic MP3 Player ✅
 
-## Decision
+- Sequential playback via macOS `afplay`
+- Directory scanning, shuffle playlist
+- BPM detection via Aubio CLI + filename fallback
 
-We will follow a phased MVP approach:
+### Phase 2: Real Audio Engine ✅
 
-### Phase 1: MVP - Basic MP3 Player
+- In-process audio via miniaudio + minimp3
+- Two-deck architecture with crossfade
+- Pitch-independent time-stretching (Signalsmith Stretch)
+- 3-band EQ per deck (low/mid/high)
+- Looping support
 
-- **Goal**: Play MP3 files sequentially.
-- **Core**: Simple audio output loop.
-- **Interface**: Basic TUI.
+### Phase 3: Analysis + Smart Mixing ✅
 
-### Phase 2: MVP - Audio Analysis Integration
+- Offline analysis: BPM, key, energy, cue points, loops (`scan` command)
+- JSON sidecar storage with incremental rescans
+- ID3 tag reading + filename parsing + configurable cleanup
+- Key detection via libkeyfinder
+- Camelot wheel for harmonic mixing
+- MixPlanner: track selection by key/BPM, 5 transition types
+- Deterministic mix plan generation and execution
+- Library view (`list`) and duplicate detection (`dupes`)
 
-- **Goal**: Add BPM and Key detection.
-- **Core**: Integration of an analysis engine (e.g., Aubio).
-- **Logic**: Basic playlist generation based on BPM.
+### Phase 4: DMX + Hardware + Autopilot (Planned)
 
-### Phase 3: Full Show-Master
-
-- **Goal**: DMX, Hardware Controllers, and Autopilot.
-- **Core**: DMX/MIDI drivers and automation algorithms.
+- DMX/Art-Net lighting control synced to audio events
+- MIDI/HID hardware controller support
+- Autopilot state machine
+- TUI dashboard (FTXUI)
+- Optional web interface
 
 ## Consequences
 
-- Development focus remains on the audio engine foundation before attempting complex hardware integration.
+- Each phase is independently testable and deployable.
+- The DI architecture (interfaces) ensures components can be swapped per phase.

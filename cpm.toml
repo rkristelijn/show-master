@@ -2,8 +2,10 @@
 name = "show-master"
 version = "0.1.0"
 lang = "cpp"
-build = "make"
+build = make
 config-dir = ".config"
+cflags = "-std=c++20 -I vendor -I vendor/signalsmith-stretch -I /opt/homebrew/include"
+ldflags = "-framework CoreAudio -framework AudioToolbox -framework CoreFoundation -lpthread -L/opt/homebrew/lib -lkeyfinder"
 
 [tools]
 llvm = "19"
@@ -41,3 +43,6 @@ threshold = 20
 pre-commit = false
 pre-push = false
 commit-msg = false
+
+[binaries]
+show-master-tui = "src/tui_main.cpp"
