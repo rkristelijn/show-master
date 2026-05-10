@@ -20,6 +20,7 @@
 #include <fcntl.h>
 
 #include "analysis/StructureAnalyzer.hpp"
+#include "engine/CueEditor.hpp"
 #include "engine/MiniAudioEngine.hpp"
 #include "mix/MixPlanner.hpp"
 #include "model/TrackMetaJson.hpp"
@@ -580,6 +581,7 @@ int main(int argc, char* argv[]) {
     else if (!std::strcmp(argv[i], "play"))  cmd = "play";
     else if (!std::strcmp(argv[i], "list"))  cmd = "list";
     else if (!std::strcmp(argv[i], "dupes")) cmd = "dupes";
+    else if (!std::strcmp(argv[i], "cue"))   cmd = "cue";
     else if (!std::strcmp(argv[i], "--demo")) demo = true;
     else if ((!std::strcmp(argv[i], "--bpm") || !std::strcmp(argv[i], "-b")) && i + 1 < argc)
       bpm = std::stof(argv[++i]);
@@ -593,6 +595,7 @@ int main(int argc, char* argv[]) {
   if (cmd == "scan")  return cmd_scan(dir);
   if (cmd == "list")  return cmd_list(dir);
   if (cmd == "dupes") return cmd_dupes(dir);
+  if (cmd == "cue")   return show_master::CueEditor::run(dir);
   if (cmd == "play")  return cmd_play(dir, bpm, demo);
 
   // Default: auto scan if needed, then play
