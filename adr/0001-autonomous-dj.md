@@ -31,6 +31,7 @@ Add spectral analysis during `scan` to classify each track on two axes:
 | **Intensity** | −1 to +1 | ambient, chill | driving, hard |
 
 Derived from:
+
 - **Spectral centroid** (brightness) — high frequencies = brighter = higher valence
 - **Low-mid energy** (200–800Hz warmth) — more = deeper = lower valence
 - **Vocal presence** (1–4kHz) — more = emotional/melodic
@@ -42,6 +43,7 @@ Stored in TrackMeta as `float valence, intensity;`
 ### Step 2: Phrase Grid + Pickup Detection
 
 After beat grid detection, analyze the pattern:
+
 - Find where the 8-bar (32-beat) pattern stabilizes
 - Detect if there's a 4-beat or 8-beat pickup before the first full phrase
 - Store `phrase_offset` (beats before first full phrase boundary)
@@ -52,6 +54,7 @@ This fixes beat-sync issues where the first beat isn't the first *phrase* beat.
 ### Step 3: Melody Onset Detection (Mixable Zones)
 
 Compute spectral flux in two bands:
+
 - **Percussion band**: 20–200Hz (kick, bass)
 - **Melody band**: 300Hz–4kHz (vocals, synths, pads)
 
@@ -63,6 +66,7 @@ Store as `vector<MixableZone>` with start/end times. The intro and outro should 
 ### Step 4: BPM Curve in Planner
 
 Replace single `target_bpm` with a BPM curve:
+
 - `bpm_start` (warm-up BPM, e.g. 120)
 - `bpm_peak` (peak BPM, e.g. 136)
 - `bpm_end` (cooldown BPM, e.g. 128)
@@ -102,6 +106,7 @@ Non-blocking stdin reader during playback. Commands:
 ### Step 7: Re-planning on the Fly
 
 When a live command changes the mood/bpm/intensity target:
+
 1. Current track continues playing normally
 2. MixPlanner re-runs for remaining slots with updated parameters
 3. Next transition uses the new plan
@@ -109,7 +114,7 @@ When a live command changes the mood/bpm/intensity target:
 
 ## Implementation Order
 
-```
+```text
 Step 1 (mood)  ──→ Step 4 (BPM curve) ──→ Step 6 (live controls)
      │                    │                       │
      ↓                    ↓                       ↓

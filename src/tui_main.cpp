@@ -1,12 +1,14 @@
 // show-master-tui — TUI client for show-master event stream
-#include "tui/TuiClient.hpp"
-#include <csignal>
-#include <cstring>
-#include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include <csignal>
+#include <cstring>
+#include <string>
 #include <thread>
+
+#include "tui/TuiClient.hpp"
 
 static volatile bool running = true;
 static void sig(int) { running = false; }
@@ -15,7 +17,10 @@ int main() {
   signal(SIGINT, sig);
 
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) { perror("socket"); return 1; }
+  if (fd < 0) {
+    perror("socket");
+    return 1;
+  }
 
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;

@@ -4,6 +4,10 @@
 //        show-master dupes [dir]        — find duplicates
 //        show-master play [dir] [--bpm N] — mix with plan
 //        show-master [dir] [--bpm N]    — auto scan + play
+#include <fcntl.h>
+#include <termios.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -15,9 +19,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include <termios.h>
-#include <unistd.h>
-#include <fcntl.h>
 
 #include "analysis/StructureAnalyzer.hpp"
 #include "engine/CueEditor.hpp"
@@ -53,28 +54,24 @@ static std::vector<show_master::TrackMeta> load_library(const std::string& dir) 
 static int cmd_scan(const std::string& dir) {
   std::cout << "--- Show-Master Scan ---" << std::endl;
   auto tracks = show_master::DirectoryScanner::find_files(dir);
-  if (tracks.empty()) { std::cerr << "No mp3 files found in " << dir << "\n"; return 1; }
+  if (tracks.empty()) {
+    std::cerr << "No mp3 files found in " << dir << "\n";
+    return 1;
+  }
   std::cout << "Found " << tracks.size() << " tracks in " << dir << "\n" << std::endl;
 
   auto t_total = std::chrono::steady_clock::now();
   for (size_t i = 0; i < tracks.size(); ++i) {
-    std::cout << "  [" << i + 1 << "/" << tracks.size() << "] "
-              << tracks[i].title << " " << std::flush;
+    std::cout << "  [" << i + 1 << "/" << tracks.size() << "] " << tracks[i].title << " " << std::flush;
     auto t0 = std::chrono::steady_clock::now();
     std::string work;
     auto meta = show_master::StructureAnalyzer::analyze_incremental(tracks[i].path, work);
     if (work != "up to date") show_master::TrackMetaJson::write(meta);
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - t0).count();
-    std::cout << std::fixed << std::setprecision(1)
-              << meta.bpm << " BPM " << meta.key
-              << " V:" << std::setprecision(2) << meta.valence
-              << " I:" << meta.intensity
-              << " | " << work
-              << " (" << ms << "ms)" << std::endl;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << std::fixed << std::setprecision(1) << meta.bpm << " BPM " << meta.key << " V:" << std::setprecision(2) << meta.valence
+              << " I:" << meta.intensity << " | " << work << " (" << ms << "ms)" << std::endl;
   }
-  auto total = std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::steady_clock::now() - t_total).count();
+  auto total = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_total).count();
   std::cout << "\n✓ " << tracks.size() << " tracks in " << total / 1000.0 << "s" << std::endl;
   return 0;
 }
@@ -83,27 +80,26 @@ static int cmd_scan(const std::string& dir) {
 
 static int cmd_list(const std::string& dir) {
   auto tracks = load_library(dir);
-  if (tracks.empty()) { std::cerr << "No analysis found. Run: show-master scan\n"; return 1; }
+  if (tracks.empty()) {
+    std::cerr << "No analysis found. Run: show-master scan\n";
+    return 1;
+  }
 
   int wa = 25, wt = 35, wr = 22, wg = 16;
-  auto pad = [](const std::string& s, int w) {
-    return s.size() >= size_t(w) ? s.substr(0, w) : s + std::string(w - s.size(), ' ');
-  };
+  auto pad = [](const std::string& s, int w) { return s.size() >= size_t(w) ? s.substr(0, w) : s + std::string(w - s.size(), ' '); };
 
-  std::cout << pad("#", 3) << "  " << pad("Artist", wa) << "  " << pad("Title", wt) << "  "
-            << pad("Mix", wr) << "  " << pad("Genre", wg) << "  "
+  std::cout << pad("#", 3) << "  " << pad("Artist", wa) << "  " << pad("Title", wt) << "  " << pad("Mix", wr) << "  " << pad("Genre", wg)
+            << "  "
             << "  BPM  Key  Dur      Mix-in    Mix-out" << std::endl;
   std::cout << std::string(wa + wt + wr + wg + 70, '-') << std::endl;
 
   for (size_t i = 0; i < tracks.size(); ++i) {
     auto& m = tracks[i];
-    char bpm[8]; std::snprintf(bpm, sizeof(bpm), "%5.1f", m.bpm);
-    std::cout << pad(std::to_string(i + 1), 3) << "  "
-              << pad(m.artist, wa) << "  " << pad(m.title, wt) << "  "
-              << pad(m.remix, wr) << "  " << pad(m.genre, wg) << "  "
-              << bpm << "  " << pad(m.key, 3) << "  "
-              << fmt_time(m.duration_sec) << "  "
-              << fmt_time(m.mix_in) << "  " << fmt_time(m.mix_out) << std::endl;
+    char bpm[8];
+    std::snprintf(bpm, sizeof(bpm), "%5.1f", m.bpm);
+    std::cout << pad(std::to_string(i + 1), 3) << "  " << pad(m.artist, wa) << "  " << pad(m.title, wt) << "  " << pad(m.remix, wr) << "  "
+              << pad(m.genre, wg) << "  " << bpm << "  " << pad(m.key, 3) << "  " << fmt_time(m.duration_sec) << "  " << fmt_time(m.mix_in)
+              << "  " << fmt_time(m.mix_out) << std::endl;
   }
   std::cout << "\n" << tracks.size() << " tracks" << std::endl;
   return 0;
@@ -113,20 +109,24 @@ static int cmd_list(const std::string& dir) {
 
 static int cmd_dupes(const std::string& dir) {
   auto tracks = load_library(dir);
-  if (tracks.empty()) { std::cerr << "No analysis found. Run: show-master scan\n"; return 1; }
+  if (tracks.empty()) {
+    std::cerr << "No analysis found. Run: show-master scan\n";
+    return 1;
+  }
 
   auto norm = [](const std::string& s) {
     std::string r;
     for (char c : s) {
-      if (c >= 'A' && c <= 'Z') r += c + 32;
-      else if (c != ' ' && c != '-' && c != '_' && c != '\'') r += c;
+      if (c >= 'A' && c <= 'Z')
+        r += c + 32;
+      else if (c != ' ' && c != '-' && c != '_' && c != '\'')
+        r += c;
     }
     return r;
   };
 
   std::map<std::string, std::vector<size_t>> groups;
-  for (size_t i = 0; i < tracks.size(); ++i)
-    groups[norm(tracks[i].artist) + "|" + norm(tracks[i].title)].push_back(i);
+  for (size_t i = 0; i < tracks.size(); ++i) groups[norm(tracks[i].artist) + "|" + norm(tracks[i].title)].push_back(i);
 
   int dupes = 0;
   for (auto& [key, idx] : groups) {
@@ -139,8 +139,8 @@ static int cmd_dupes(const std::string& dir) {
     std::cout << "  " << tracks[idx[0]].artist << " - " << tracks[idx[0]].title << "\n";
     for (auto i : idx) {
       auto slash = tracks[i].path.rfind('/');
-      std::cout << "    " << (tracks[i].remix.empty() ? "(no mix)" : tracks[i].remix)
-                << "  " << (slash != std::string::npos ? tracks[i].path.substr(slash + 1) : tracks[i].path) << "\n";
+      std::cout << "    " << (tracks[i].remix.empty() ? "(no mix)" : tracks[i].remix) << "  "
+                << (slash != std::string::npos ? tracks[i].path.substr(slash + 1) : tracks[i].path) << "\n";
     }
     std::cout << std::endl;
   }
@@ -162,7 +162,12 @@ struct RawTerminal {
     tcsetattr(STDIN_FILENO, TCSANOW, &raw);
     active = true;
   }
-  void disable() { if (active) { tcsetattr(STDIN_FILENO, TCSANOW, &orig); active = false; } }
+  void disable() {
+    if (active) {
+      tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+      active = false;
+    }
+  }
   ~RawTerminal() { disable(); }
   // Returns 0 if no input, else the character
   char poll() {
@@ -176,24 +181,34 @@ struct RawTerminal {
 
 static std::string json_str(const std::string& k, const std::string& v) {
   std::string r = "\"" + k + "\":\"";
-  for (char c : v) { if (c == '"') r += "\\\""; else r += c; }
+  for (char c : v) {
+    if (c == '"')
+      r += "\\\"";
+    else
+      r += c;
+  }
   return r + "\"";
 }
 static std::string json_num(const std::string& k, float v) {
-  char buf[32]; std::snprintf(buf, sizeof(buf), "%.3f", v);
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.3f", v);
   return "\"" + k + "\":" + buf;
 }
-static std::string json_int(const std::string& k, int v) {
-  return "\"" + k + "\":" + std::to_string(v);
-}
+static std::string json_int(const std::string& k, int v) { return "\"" + k + "\":" + std::to_string(v); }
 
 static int cmd_play(const std::string& dir, float target_bpm, bool demo = false) {
   auto tracks = load_library(dir);
-  if (tracks.empty()) { std::cerr << "No analyzed tracks. Run: show-master scan\n"; return 1; }
+  if (tracks.empty()) {
+    std::cerr << "No analyzed tracks. Run: show-master scan\n";
+    return 1;
+  }
 
   float mix_bpm = target_bpm > 0 ? target_bpm : 128;
   auto plan = show_master::MixPlanner::plan(tracks, mix_bpm);
-  if (plan.steps.size() < 2) { std::cerr << "Need at least 2 tracks.\n"; return 1; }
+  if (plan.steps.size() < 2) {
+    std::cerr << "Need at least 2 tracks.\n";
+    return 1;
+  }
   show_master::MixPlanner::print(plan, tracks);
 
   show_master::MiniAudioEngine engine;
@@ -211,17 +226,15 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
       auto& s = plan.steps[i];
       auto& t = tracks[s.track_idx];
       if (i) steps += ",";
-      steps += "{" + json_str("artist", t.artist) + "," + json_str("title", t.title) + ","
-             + json_str("key", t.key) + "," + json_num("bpm", t.bpm) + ","
-             + json_num("play_bpm", s.play_bpm) + "," + json_num("cue_in", s.cue_in) + ","
-             + json_num("cue_out", s.cue_out) + ","
-             + json_str("transition", i < plan.steps.size()-1 ? s.transition.name : "") + ","
-             + json_int("transition_bars", i < plan.steps.size()-1 ? s.transition.bars : 0) + "}";
+      steps += "{" + json_str("artist", t.artist) + "," + json_str("title", t.title) + "," + json_str("key", t.key) + "," +
+               json_num("bpm", t.bpm) + "," + json_num("play_bpm", s.play_bpm) + "," + json_num("cue_in", s.cue_in) + "," +
+               json_num("cue_out", s.cue_out) + "," + json_str("transition", i < plan.steps.size() - 1 ? s.transition.name : "") + "," +
+               json_int("transition_bars", i < plan.steps.size() - 1 ? s.transition.bars : 0) + "}";
     }
     steps += "]";
-    mix_plan_json = "{\"type\":\"mix_plan\"," + json_num("bpm_start", plan.bpm_start) + ","
-            + json_num("bpm_peak", plan.bpm_peak) + "," + json_num("bpm_end", plan.bpm_end) + ","
-            + json_int("total_tracks", (int)plan.steps.size()) + ",\"steps\":" + steps + "}";
+    mix_plan_json = "{\"type\":\"mix_plan\"," + json_num("bpm_start", plan.bpm_start) + "," + json_num("bpm_peak", plan.bpm_peak) + "," +
+                    json_num("bpm_end", plan.bpm_end) + "," + json_int("total_tracks", (int)plan.steps.size()) + ",\"steps\":" + steps +
+                    "}";
     ev.emit(mix_plan_json);
   }
 
@@ -276,8 +289,8 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
       mix_total_phrases = std::max(1, cur.transition.bars / 8);
       mix_dur = mix_total_phrases * phrase_sec;
 
-      std::cout << "↔ " << cur.transition.name << " (" << mix_total_phrases << " phrases, "
-                << std::fixed << std::setprecision(1) << mix_dur << "s)" << std::endl;
+      std::cout << "↔ " << cur.transition.name << " (" << mix_total_phrases << " phrases, " << std::fixed << std::setprecision(1) << mix_dur
+                << "s)" << std::endl;
       std::cout << "▶ " << next_track.artist << " - " << next_track.title << std::endl;
 
       // Load incoming track, start at first_beat with phase-lock to outgoing deck
@@ -287,7 +300,7 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
         // Get outgoing deck's position in its beat grid
         float out_pos = out_deck->position_sec();
         float out_beat_sec = 60.0f / (cur.play_bpm / cur.playback_rate);  // source BPM beat duration
-        float out_phase = std::fmod(out_pos, out_beat_sec * 4);  // phase within bar (source time)
+        float out_phase = std::fmod(out_pos, out_beat_sec * 4);           // phase within bar (source time)
         // Incoming track: offset first_beat so bars align
         float in_beat_sec = 60.0f / next_track.bpm;
         float in_bar_sec = in_beat_sec * 4;
@@ -372,8 +385,10 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
 
         auto* new_deck = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
         if (new_deck) {
-          new_deck->set_eq_low(1); new_deck->set_eq_mid(1);
-          new_deck->set_eq_high(1); new_deck->set_gain(1);
+          new_deck->set_eq_low(1);
+          new_deck->set_eq_mid(1);
+          new_deck->set_eq_high(1);
+          new_deck->set_gain(1);
         }
 
         ++step_idx;
@@ -413,10 +428,12 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
           size_t swap_idx = 0;
           for (size_t i = step_idx + 2; i < plan.steps.size(); ++i) {
             float v = tracks[plan.steps[i].track_idx].valence;
-            if (v < lowest_v) { lowest_v = v; swap_idx = i; }
+            if (v < lowest_v) {
+              lowest_v = v;
+              swap_idx = i;
+            }
           }
-          if (swap_idx > step_idx + 1)
-            std::swap(plan.steps[step_idx + 2], plan.steps[swap_idx]);
+          if (swap_idx > step_idx + 1) std::swap(plan.steps[step_idx + 2], plan.steps[swap_idx]);
         }
       } else if (key == 'h' || key == 'H') {
         // Harder: bump BPM target up
@@ -437,18 +454,18 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
           size_t swap_idx = 0;
           for (size_t i = step_idx + 2; i < plan.steps.size(); ++i) {
             float v = tracks[plan.steps[i].track_idx].vocal_presence;
-            if (v > best_voc) { best_voc = v; swap_idx = i; }
+            if (v > best_voc) {
+              best_voc = v;
+              swap_idx = i;
+            }
           }
-          if (swap_idx > step_idx + 1)
-            std::swap(plan.steps[step_idx + 2], plan.steps[swap_idx]);
+          if (swap_idx > step_idx + 1) std::swap(plan.steps[step_idx + 2], plan.steps[swap_idx]);
         }
       } else if (key == '?') {
         // Status
         auto& ct = tracks[plan.steps[step_idx].track_idx];
-        std::cout << "📊 Track " << step_idx + 1 << "/" << plan.steps.size()
-                  << "  " << ct.artist << " - " << ct.title
-                  << "  BPM:" << plan.steps[step_idx].play_bpm
-                  << "  State:" << (state == PLAYING ? "playing" : "mixing") << std::endl;
+        std::cout << "📊 Track " << step_idx + 1 << "/" << plan.steps.size() << "  " << ct.artist << " - " << ct.title
+                  << "  BPM:" << plan.steps[step_idx].play_bpm << "  State:" << (state == PLAYING ? "playing" : "mixing") << std::endl;
         if (step_idx + 1 < plan.steps.size()) {
           auto& nt = tracks[plan.steps[step_idx + 1].track_idx];
           std::cout << "   Next: " << nt.artist << " - " << nt.title << std::endl;
@@ -492,45 +509,49 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
       std::string cues_json = "[";
       for (size_t ci = 0; ci < ct.cues.size(); ++ci) {
         if (ci) cues_json += ",";
-        cues_json += "{" + json_str("type", ct.cues[ci].type) + ","
-                   + json_num("pos", ct.cues[ci].pos) + "}";
+        cues_json += "{" + json_str("type", ct.cues[ci].type) + "," + json_num("pos", ct.cues[ci].pos) + "}";
       }
       cues_json += "]";
 
-      std::string deck_a = "{" + json_str("artist", on_a ? ct.artist : "") + ","
-        + json_str("title", on_a ? ct.title : "") + ","
-        + json_num("bpm", cs.play_bpm) + "," + json_str("key", ct.key) + ","
-        + json_num("position", da ? da->position_sec() : 0) + ","
-        + json_num("duration", da ? da->duration_sec() : 0) + ","
-        + json_num("mix_in", ct.mix_in) + "," + json_num("mix_out", ct.mix_out) + ","
-        + json_num("gain", da ? da->gain() : 0) + ","
-        + json_num("eq_lo", da ? da->eq_low() : 0) + ","
-        + json_num("eq_mid", da ? da->eq_mid() : 0) + ","
-        + json_num("eq_hi", da ? da->eq_high() : 0) + ","
-        + json_str("state", (da && da->is_playing()) ? "playing" : "standby") + "}";
+      std::string deck_a = "{" + json_str("artist", on_a ? ct.artist : "") + "," + json_str("title", on_a ? ct.title : "") + "," +
+                           json_num("bpm", cs.play_bpm) + "," + json_str("key", ct.key) + "," +
+                           json_num("position", da ? da->position_sec() : 0) + "," + json_num("duration", da ? da->duration_sec() : 0) +
+                           "," + json_num("mix_in", ct.mix_in) + "," + json_num("mix_out", ct.mix_out) + "," +
+                           json_num("gain", da ? da->gain() : 0) + "," + json_num("eq_lo", da ? da->eq_low() : 0) + "," +
+                           json_num("eq_mid", da ? da->eq_mid() : 0) + "," + json_num("eq_hi", da ? da->eq_high() : 0) + "," +
+                           json_str("state", (da && da->is_playing()) ? "playing" : "standby") + "}";
 
       // For deck B, get the incoming track info if mixing
       std::string b_artist, b_title, b_key;
       float b_mix_in = 0, b_mix_out = 0, b_bpm = 0;
       if (state == MIXING && step_idx + 1 < plan.steps.size()) {
         auto& nt = tracks[plan.steps[step_idx + 1].track_idx];
-        if (on_a) { b_artist = nt.artist; b_title = nt.title; b_key = nt.key; b_mix_in = nt.mix_in; b_mix_out = nt.mix_out; b_bpm = plan.steps[step_idx+1].play_bpm; }
+        if (on_a) {
+          b_artist = nt.artist;
+          b_title = nt.title;
+          b_key = nt.key;
+          b_mix_in = nt.mix_in;
+          b_mix_out = nt.mix_out;
+          b_bpm = plan.steps[step_idx + 1].play_bpm;
+        }
       }
-      if (!on_a) { b_artist = ct.artist; b_title = ct.title; b_key = ct.key; b_mix_in = ct.mix_in; b_mix_out = ct.mix_out; b_bpm = cs.play_bpm; }
+      if (!on_a) {
+        b_artist = ct.artist;
+        b_title = ct.title;
+        b_key = ct.key;
+        b_mix_in = ct.mix_in;
+        b_mix_out = ct.mix_out;
+        b_bpm = cs.play_bpm;
+      }
 
-      std::string deck_b = "{" + json_str("artist", on_a ? b_artist : ct.artist) + ","
-        + json_str("title", on_a ? b_title : ct.title) + ","
-        + json_num("bpm", on_a ? b_bpm : cs.play_bpm) + ","
-        + json_str("key", on_a ? b_key : ct.key) + ","
-        + json_num("position", db ? db->position_sec() : 0) + ","
-        + json_num("duration", db ? db->duration_sec() : 0) + ","
-        + json_num("mix_in", on_a ? b_mix_in : ct.mix_in) + ","
-        + json_num("mix_out", on_a ? b_mix_out : ct.mix_out) + ","
-        + json_num("gain", db ? db->gain() : 0) + ","
-        + json_num("eq_lo", db ? db->eq_low() : 0) + ","
-        + json_num("eq_mid", db ? db->eq_mid() : 0) + ","
-        + json_num("eq_hi", db ? db->eq_high() : 0) + ","
-        + json_str("state", (db && db->is_playing()) ? "playing" : "standby") + "}";
+      std::string deck_b = "{" + json_str("artist", on_a ? b_artist : ct.artist) + "," + json_str("title", on_a ? b_title : ct.title) +
+                           "," + json_num("bpm", on_a ? b_bpm : cs.play_bpm) + "," + json_str("key", on_a ? b_key : ct.key) + "," +
+                           json_num("position", db ? db->position_sec() : 0) + "," + json_num("duration", db ? db->duration_sec() : 0) +
+                           "," + json_num("mix_in", on_a ? b_mix_in : ct.mix_in) + "," +
+                           json_num("mix_out", on_a ? b_mix_out : ct.mix_out) + "," + json_num("gain", db ? db->gain() : 0) + "," +
+                           json_num("eq_lo", db ? db->eq_low() : 0) + "," + json_num("eq_mid", db ? db->eq_mid() : 0) + "," +
+                           json_num("eq_hi", db ? db->eq_high() : 0) + "," +
+                           json_str("state", (db && db->is_playing()) ? "playing" : "standby") + "}";
 
       std::string trans = "null";
       if (state == MIXING) {
@@ -538,26 +559,17 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
         int cur_phrase = std::min((int)(mix_elapsed / phrase_sec), mix_total_phrases);
         float progress = (float)cur_phrase / mix_total_phrases;
         auto& cs2 = plan.steps[step_idx];
-        trans = "{" + json_str("name", cs2.transition.name) + ","
-              + json_int("bars", cs2.transition.bars) + ","
-              + json_int("phrase", cur_phrase) + ","
-              + json_int("total_phrases", mix_total_phrases) + ","
-              + json_num("progress", progress) + "}";
+        trans = "{" + json_str("name", cs2.transition.name) + "," + json_int("bars", cs2.transition.bars) + "," +
+                json_int("phrase", cur_phrase) + "," + json_int("total_phrases", mix_total_phrases) + "," + json_num("progress", progress) +
+                "}";
       }
 
-      ev.emit("{\"type\":\"state\"," + json_int("step", (int)step_idx) + ","
-              + json_int("total_steps", (int)plan.steps.size()) + ","
-              + json_str("mode", state == PLAYING ? "playing" : "mixing") + ","
-              + json_num("bpm_start", plan.bpm_start) + ","
-              + json_num("bpm_peak", plan.bpm_peak) + ","
-              + json_num("bpm_end", plan.bpm_end) + ","
-              + json_int("beat", beat_in_phrase) + ","
-              + json_int("kick", on_kick ? 1 : 0) + ","
-              + json_str("section", section) + ","
-              + json_num("crossfade", engine.crossfade()) + ","
-              + "\"cues\":" + cues_json + ","
-              + "\"deck_a\":" + deck_a + ",\"deck_b\":" + deck_b + ","
-              + "\"transition\":" + trans + "}");
+      ev.emit("{\"type\":\"state\"," + json_int("step", (int)step_idx) + "," + json_int("total_steps", (int)plan.steps.size()) + "," +
+              json_str("mode", state == PLAYING ? "playing" : "mixing") + "," + json_num("bpm_start", plan.bpm_start) + "," +
+              json_num("bpm_peak", plan.bpm_peak) + "," + json_num("bpm_end", plan.bpm_end) + "," + json_int("beat", beat_in_phrase) + "," +
+              json_int("kick", on_kick ? 1 : 0) + "," + json_str("section", section) + "," + json_num("crossfade", engine.crossfade()) +
+              "," + "\"cues\":" + cues_json + "," + "\"deck_a\":" + deck_a + ",\"deck_b\":" + deck_b + "," + "\"transition\":" + trans +
+              "}");
     }
   }
 
@@ -577,32 +589,45 @@ int main(int argc, char* argv[]) {
   bool demo = false;
 
   for (int i = 1; i < argc; ++i) {
-    if (!std::strcmp(argv[i], "scan"))  cmd = "scan";
-    else if (!std::strcmp(argv[i], "play"))  cmd = "play";
-    else if (!std::strcmp(argv[i], "list"))  cmd = "list";
-    else if (!std::strcmp(argv[i], "dupes")) cmd = "dupes";
-    else if (!std::strcmp(argv[i], "cue"))   cmd = "cue";
-    else if (!std::strcmp(argv[i], "--demo")) demo = true;
+    if (!std::strcmp(argv[i], "scan"))
+      cmd = "scan";
+    else if (!std::strcmp(argv[i], "play"))
+      cmd = "play";
+    else if (!std::strcmp(argv[i], "list"))
+      cmd = "list";
+    else if (!std::strcmp(argv[i], "dupes"))
+      cmd = "dupes";
+    else if (!std::strcmp(argv[i], "cue"))
+      cmd = "cue";
+    else if (!std::strcmp(argv[i], "--demo"))
+      demo = true;
     else if ((!std::strcmp(argv[i], "--bpm") || !std::strcmp(argv[i], "-b")) && i + 1 < argc)
       bpm = std::stof(argv[++i]);
-    else if (argv[i][0] != '-') dir = argv[i];
+    else if (argv[i][0] != '-')
+      dir = argv[i];
   }
 
   if (dir[0] == '~') {
     if (auto* h = getenv("HOME")) dir = std::string(h) + dir.substr(1);
   }
 
-  if (cmd == "scan")  return cmd_scan(dir);
-  if (cmd == "list")  return cmd_list(dir);
+  if (cmd == "scan") return cmd_scan(dir);
+  if (cmd == "list") return cmd_list(dir);
   if (cmd == "dupes") return cmd_dupes(dir);
-  if (cmd == "cue")   return show_master::CueEditor::run(dir);
-  if (cmd == "play")  return cmd_play(dir, bpm, demo);
+  if (cmd == "cue") return show_master::CueEditor::run(dir);
+  if (cmd == "play") return cmd_play(dir, bpm, demo);
 
   // Default: auto scan if needed, then play
   auto files = show_master::DirectoryScanner::find_files(dir);
   bool need_scan = false;
   for (auto& f : files)
-    if (!show_master::TrackMetaJson::exists(f.path)) { need_scan = true; break; }
-  if (need_scan) { cmd_scan(dir); std::cout << std::endl; }
+    if (!show_master::TrackMetaJson::exists(f.path)) {
+      need_scan = true;
+      break;
+    }
+  if (need_scan) {
+    cmd_scan(dir);
+    std::cout << std::endl;
+  }
   return cmd_play(dir, bpm, demo);
 }

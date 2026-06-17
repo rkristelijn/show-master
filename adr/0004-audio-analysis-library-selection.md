@@ -29,18 +29,21 @@ We need to extract BPM, musical key, beat grid, and structural cues (intro/outro
 Use a **two-library approach** plus custom energy analysis:
 
 ### BPM + Beat Grid + Onsets: Aubio
+
 - `aubio_tempo` for BPM and beat positions
 - `aubio_onset` for transient detection
 - Lightweight C library, already installed via brew
 - Phase 2: CLI-based (`aubio tempo -i file`), Phase 3: C API for precision
 
 ### Key Detection: libkeyfinder
+
 - Chromagram → key profile matching
 - Used in production by Mixxx DJ software
 - Outputs standard keys (C major, Am, etc.) — we map to Camelot notation
 - Install via `brew install libkeyfinder`
 
 ### Structural Cue Points: Custom Energy Analysis
+
 - Compute RMS energy envelope over beat-aligned windows
 - Detect sections by energy transitions:
   - **Intro**: low energy at start
@@ -52,6 +55,7 @@ Use a **two-library approach** plus custom energy analysis:
 - No external dependency — pure DSP on decoded PCM
 
 ### Future: ML-based segmentation
+
 - If energy-based detection proves insufficient, evaluate Essentia's TensorFlow models or the `all-in-one` Python tool as an offline pre-processing step.
 
 ## Consequences

@@ -12,13 +12,14 @@ EQ changes during transitions were applied as discrete steps at phrase boundarie
 
 Compute EQ target values continuously based on transition progress `p = elapsed / duration`, then lerp the actual EQ toward the target every main-loop iteration (~10ms):
 
-```
+```text
 actual = actual + (target - actual) * 0.2
 ```
 
 The 0.2 factor means the EQ reaches 87% of target in 5 iterations (50ms) and 98% in 10 iterations (100ms). This is fast enough to follow the transition curve but slow enough to avoid clicks.
 
 Target curves remain the same two-phase design:
+
 - **First half (p 0→0.5)**: outgoing bass fades, incoming bass/mids/highs creep in
 - **Second half (p 0.5→1.0)**: outgoing fully fades, incoming reaches unity
 

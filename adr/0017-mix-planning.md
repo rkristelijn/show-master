@@ -12,7 +12,7 @@ A DJ mix is not random — track order, transition timing, and transition type a
 
 ### MixPlanner generates a MixPlan
 
-```
+```text
 TrackMeta[] → filter by BPM → sort by key → assign transitions → MixPlan
 ```
 
@@ -39,6 +39,7 @@ Each step in the plan contains:
 ### Execution
 
 The player:
+
 1. Prints the full plan before starting
 2. Loads track on deck A, cued to `cue_in`
 3. Plays until `cue_out` is reached
@@ -50,7 +51,8 @@ The player:
 ### Plan visibility
 
 The plan is printed before playback:
-```
+
+```text
 === Mix Plan (12 tracks @ 128 BPM) ===
 
   1. Above & Beyond - Sun & Moon (Club Mix)

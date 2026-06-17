@@ -36,7 +36,7 @@ Ctrl+C to stop.
 
 ## Architecture
 
-```
+```text
 src/
 ├── main.cpp                    # CLI entry point
 ├── model/                      # Track metadata + JSON persistence
@@ -80,7 +80,7 @@ Each MP3 gets a `.json` sidecar with microsecond-precision analysis:
 
 Edit `cleanup.txt` to configure filename/tag cleanup:
 
-```
+```text
 remove: www.myfreemp3.click
 replace: &amp; → &
 replace: _ → (space)

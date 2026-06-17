@@ -62,6 +62,7 @@ Use **offline analysis with JSON sidecar files**:
 ## Consequences
 
 **Positive:**
+
 - Fast playback startup (no analysis at play time)
 - Human-readable metadata for debugging
 - Easy to back up, version, and share analysis results
@@ -69,10 +70,12 @@ Use **offline analysis with JSON sidecar files**:
 - No database migration complexity
 
 **Negative:**
+
 - Sidecar files can be accidentally separated from MP3s
 - JSON parsing overhead (minimal, cached in memory)
 - Two files per track to manage
 
 **Trade-offs:**
+
 - Accepting file management overhead for simplicity and portability
 - Favoring human-readable JSON over binary formats

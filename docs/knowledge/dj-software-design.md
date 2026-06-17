@@ -3,6 +3,7 @@
 ## Core Components of DJ Software
 
 ### Audio Engine
+
 - Real-time audio processing with low latency (<10ms perceptible, <5ms ideal)
 - Sample-accurate playback and mixing
 - Ring buffer / circular buffer for audio streaming
@@ -13,6 +14,7 @@
 - Thread priority: audio thread must be real-time priority (no allocations, no locks)
 
 ### Deck Architecture
+
 - Minimum 2 decks (A/B), professional software supports 4+
 - Each deck maintains independent state:
   - Current position (samples or microseconds)
@@ -27,6 +29,7 @@
 - Deck reads from decoded audio buffer, applies DSP chain, outputs to mixer
 
 ### Mixer
+
 - Sums deck outputs with gain/EQ/filter applied
 - Crossfader: maps position to volume curves for each deck
 - Crossfader curves: linear, logarithmic, constant power, sharp cut
@@ -36,6 +39,7 @@
 - Send/return for effects
 
 ### DSP Chain (per deck, in order)
+
 1. Time-stretch (change tempo without pitch, or vice versa)
 2. Key shift (pitch without tempo change)
 3. EQ (3-band or 4-band parametric)
@@ -44,6 +48,7 @@
 6. Gain staging
 
 ### Time-Stretching Algorithms
+
 - Phase vocoder: frequency-domain, good for large stretches, can smear transients
 - WSOLA (Waveform Similarity Overlap-Add): time-domain, preserves transients
 - Elastique (commercial): high quality, used in Traktor/Serato
@@ -53,6 +58,7 @@
 - Quality vs latency tradeoff: higher quality needs more lookahead
 
 ### Beat Detection & Grid
+
 - Onset detection: find transient attacks (spectral flux, energy envelope)
 - Tempo estimation: autocorrelation, comb filter, or ML-based
 - Beat grid: evenly spaced markers at detected BPM from first downbeat
@@ -62,6 +68,7 @@
 - Libraries: aubio, essentia, librosa (Python), madmom (ML-based)
 
 ### Key Detection
+
 - Chromagram: 12-bin representation of pitch class energy
 - Profile matching: compare chromagram to major/minor key profiles (Krumhansl-Schmuckler)
 - Libraries: libkeyfinder (C++), essentia, keyfinder
@@ -69,6 +76,7 @@
 - Output: musical key (Am, C, F#m) or Camelot notation (8A, 8B, 11A)
 
 ### Waveform Display
+
 - Overview waveform: entire track, color-coded by frequency content
 - Detailed waveform: zoomed view around playhead
 - Color coding: bass=red/blue, mid=green, high=white/yellow (varies by software)
@@ -78,6 +86,7 @@
 - Scrolling vs fixed playhead: playhead moves or waveform scrolls
 
 ### Audio File Handling
+
 - Decode on load: decompress entire file to PCM in memory (fast seeking)
 - Streaming decode: decode chunks on demand (less memory, slower seeking)
 - Supported formats: MP3, AAC, FLAC, WAV, AIFF, OGG
@@ -87,6 +96,7 @@
 ## Mix Automation & Planning
 
 ### Transition Engine
+
 - Define transition as a timeline of parameter changes over N bars
 - Parameters: crossfader, EQ bands, filters, effects wet/dry, gain
 - Automation curves: linear, exponential, S-curve, step
@@ -95,6 +105,7 @@
 - Duration: measured in bars (4, 8, 16, 32, 64) at current BPM
 
 ### Mix Planning Algorithm
+
 1. Select candidate next tracks based on:
    - BPM compatibility (within ±3-5% of current, or exact match)
    - Key compatibility (Camelot wheel rules)
@@ -113,6 +124,7 @@
 6. Execute transition automation
 
 ### Cue Point Detection
+
 - Intro end: where full arrangement begins (first bass drop or full drums)
 - Drop: maximum energy point, usually after a build
 - Breakdown: energy dip, often melodic/atmospheric section
@@ -122,6 +134,7 @@
 - Detection methods: energy envelope analysis, spectral change detection, ML segmentation
 
 ### Energy Analysis
+
 - Compute energy envelope: RMS or spectral energy per segment (e.g., per bar)
 - Normalize to 0-1 scale
 - Segment into sections based on energy changes
@@ -131,6 +144,7 @@
 ## Software Architecture Patterns
 
 ### Real-Time Audio Thread Rules
+
 - No memory allocation (use pre-allocated buffers)
 - No locks (use lock-free queues for communication)
 - No I/O (no file reads, no network, no logging)
@@ -139,6 +153,7 @@
 - Communication with UI thread via lock-free ring buffers or atomic variables
 
 ### Thread Model
+
 - Audio thread: highest priority, processes audio callbacks
 - Analysis thread: background, runs BPM/key/structure detection
 - UI thread: renders waveforms, responds to user input
@@ -146,6 +161,7 @@
 - Communication: lock-free SPSC (single-producer single-consumer) queues
 
 ### State Management
+
 - Deck state: position, speed, play/pause, loop, cues
 - Mixer state: fader positions, EQ values, crossfader
 - Transport state: master clock, sync mode, tempo
@@ -153,6 +169,7 @@
 - Separate audio-thread state from UI state; sync via message passing
 
 ### Sync Modes
+
 - Internal sync: one deck is master, others follow its tempo
 - Manual: no sync, DJ beatmatches by ear
 - Beat sync: match tempo only
@@ -160,6 +177,7 @@
 - Phrase sync: match tempo, phase, and phrase position
 
 ### Library & Database
+
 - SQLite or similar for track metadata storage
 - Fields: path, title, artist, album, genre, BPM, key, duration, energy, rating, play count, date added, cue points, loops
 - Full-text search on title/artist
@@ -170,6 +188,7 @@
 - Related tracks: pre-computed compatibility scores
 
 ### File Analysis Pipeline
+
 1. Scan directory for audio files
 2. Read metadata (ID3 tags)
 3. Decode audio to PCM
@@ -183,6 +202,7 @@
 ## Professional DJ Software Reference
 
 ### Traktor (Native Instruments)
+
 - 4 decks, remix decks, stem decks
 - Internal effects engine (30+ effects)
 - Flux mode (slip), beat jump, loop recorder
@@ -190,6 +210,7 @@
 - Sync with phase detection
 
 ### Rekordbox (Pioneer DJ)
+
 - Industry standard for CDJ preparation
 - Export mode: prepare USB drives for CDJs
 - Performance mode: laptop DJing
@@ -197,6 +218,7 @@
 - Lighting mode (DMX control)
 
 ### Serato DJ
+
 - Vinyl emulation (DVS) focused
 - Tight hardware integration (Pioneer, Rane, Denon)
 - Serato Stems: real-time stem separation
@@ -204,6 +226,7 @@
 - Expansion packs for effects/visuals
 
 ### VirtualDJ
+
 - Video mixing support
 - Real-time stem separation
 - Automix with AI-powered transitions
@@ -211,6 +234,7 @@
 - Sandbox mode (preview next mix in headphones)
 
 ### Key Design Decisions for DJ Software
+
 - Latency budget: how much processing can fit in one buffer callback?
 - Decode strategy: full decode to RAM vs streaming?
 - Analysis: on-import vs on-demand vs background?
@@ -225,6 +249,7 @@
 ## Audio Processing Fundamentals
 
 ### Sample Rate & Buffer Math
+
 - At 44100 Hz, 1 beat at 120 BPM = 22050 samples
 - Buffer of 256 samples at 44100 Hz = 5.8ms latency
 - Buffer of 512 samples at 44100 Hz = 11.6ms latency
@@ -232,12 +257,14 @@
 - Total roundtrip latency = input buffer + processing + output buffer
 
 ### Crossfade Math
+
 - Linear crossfade: out = (1-x), in = x — causes volume dip at center
 - Constant power: out = cos(x·π/2), in = sin(x·π/2) — maintains perceived volume
 - Equal power: out = sqrt(1-x), in = sqrt(x)
 - For DJ mixing, constant power or custom curves preferred
 
 ### EQ Implementation
+
 - Biquad filters: efficient, 2nd order IIR filters
 - Low shelf, high shelf, peaking (parametric) for each band
 - Coefficients calculated from: frequency, Q (bandwidth), gain
@@ -245,12 +272,14 @@
 - Smooth parameter changes to avoid clicks (interpolate coefficients)
 
 ### Time-Stretch Implementation
+
 - WSOLA: find similar waveform segments, overlap-add with cross-correlation alignment
 - Phase vocoder: FFT → modify phase/magnitude → IFFT, with phase unwrapping
 - Granular: chop audio into grains, reposition in time, crossfade overlaps
 - For real-time: need low latency variant with small lookahead
 
 ### Metering
+
 - Peak meter: maximum sample value in buffer (fast attack, slow release)
 - RMS meter: root mean square over window (closer to perceived loudness)
 - LUFS (Loudness Units Full Scale): broadcast standard loudness measurement

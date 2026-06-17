@@ -160,7 +160,7 @@ classDiagram
 
 ## Source Layout
 
-```
+```text
 src/
 ├── main.cpp                              # CLI: scan, list, dupes, play
 ├── model/

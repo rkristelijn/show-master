@@ -60,11 +60,13 @@ struct CuePoints {
 ## Future: ML-Based Segmentation
 
 The energy-based approach works well for structured dance music (house, trance, techno) but may struggle with:
+
 - Tracks with multiple drops at similar energy levels.
 - Genre transitions (e.g., ambient intros on hard tracks).
 - Non-4/4 time signatures.
 
 If needed, we can add:
+
 - Essentia's TensorFlow-based segmentation models (C++ integration).
 - The `all-in-one` Python tool as an offline pre-processor.
 - Self-similarity matrix (SSM) analysis for repetition-based structure detection.

@@ -24,7 +24,7 @@ Implement a terminal-based cue editor (`./show-master cue <file.mp3>`) that repl
 
 ### Display Layout (full terminal width)
 
-```
+```text
  Track Name.mp3  132.0 BPM  ▶  1:23.45  12345678 12345678 12345678 12345678  step:0.10s
  c=cue p=phrase d=drop i=intro o=outro l/e=loop t=grid | UPPER=del | 1-9=jump | s=save q=quit
       T    I         D              B              O          (structure row)
@@ -63,6 +63,7 @@ Implement a terminal-based cue editor (`./show-master cue <file.mp3>`) that repl
 The project uses `cpm` (a custom C Project Manager, symlinked at `./cpm`). It is NOT installed globally — use `./cpm build` (not `cpm build` or `make build`). There is no Makefile.
 
 For manual compilation:
+
 ```bash
 clang++ -std=c++20 -O2 -I src -I vendor -I vendor/signalsmith-stretch -I /opt/homebrew/include \
   src/main.cpp -o show-master \
