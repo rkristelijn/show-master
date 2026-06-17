@@ -43,7 +43,7 @@ class CueEditor {
     cfg.playback.format = ma_format_f32;
     cfg.playback.channels = deck.channels();
     cfg.sampleRate = deck.sample_rate();
-    cfg.periodSizeInFrames = 512;
+    cfg.periodSizeInFrames = 256;
     cfg.pUserData = &deck;
     cfg.dataCallback = [](ma_device* dev, void* out, const void*, ma_uint32 frames) {
       static_cast<Deck*>(dev->pUserData)->render(static_cast<float*>(out), frames);
@@ -164,7 +164,7 @@ class CueEditor {
         draw(meta, pos, paused, nudge);
         last_draw = now;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
     deck.stop();
@@ -259,11 +259,95 @@ class CueEditor {
 
   // ── Display ──
 
+  /** @brief Map a time position to a screen column using 3-zone layout:
+   *  - Left flank (20%): shows full track start compressed, dimmed
+   *  - Center (60%): shows zoomed window around cursor
+   *  - Right flank (20%): shows full track end compressed, dimmed
+   *  When nudge >= dur/W (no zoom), falls back to linear full-track view.
+   */
+  struct ViewMap {
+    int W;            // total columns
+    int flank;        // columns per flank
+    int center;       // columns for center zone
+    int center_start; // first center column
+    float zoom_lo;    // time start of zoom window
+    float zoom_hi;    // time end of zoom window
+    float dur;
+    bool zoomed;      // true if actually zoomed in
+
+    static ViewMap calc(int W, float dur, float pos, float nudge) {
+      ViewMap v{};
+      v.W = W;
+      v.dur = dur;
+      float full_sec_per_col = dur / W;
+      // Zoom when nudge is smaller than what one column represents at full view
+      v.zoomed = (nudge < full_sec_per_col * 2.0f);
+      if (!v.zoomed) {
+        v.flank = 0;
+        v.center = W;
+        v.center_start = 0;
+        v.zoom_lo = 0;
+        v.zoom_hi = dur;
+        return v;
+      }
+      v.flank = W / 5;
+      v.center = W - 2 * v.flank;
+      v.center_start = v.flank;
+      // Zoom window: center shows nudge*center columns worth of time
+      float window = nudge * v.center * 2.0f;
+      window = std::max(window, dur * 0.02f);  // minimum 2% of track
+      v.zoom_lo = pos - window / 2.0f;
+      v.zoom_hi = pos + window / 2.0f;
+      if (v.zoom_lo < 0) { v.zoom_hi -= v.zoom_lo; v.zoom_lo = 0; }
+      if (v.zoom_hi > dur) { v.zoom_lo -= (v.zoom_hi - dur); v.zoom_hi = dur; }
+      v.zoom_lo = std::max(0.0f, v.zoom_lo);
+      return v;
+    }
+
+    /** @brief Convert a time to screen column, or -1 if not visible in current zone */
+    int time_to_col(float t) const {
+      if (!zoomed) return std::clamp(static_cast<int>((t / dur) * W), 0, W - 1);
+      // Left flank: maps [0, zoom_lo] to [0, flank)
+      if (t <= zoom_lo && flank > 0) {
+        if (zoom_lo <= 0) return 0;
+        return std::clamp(static_cast<int>((t / zoom_lo) * flank), 0, flank - 1);
+      }
+      // Right flank: maps [zoom_hi, dur] to [center_start+center, W)
+      if (t >= zoom_hi && flank > 0) {
+        float range = dur - zoom_hi;
+        if (range <= 0) return W - 1;
+        int col = center_start + center + static_cast<int>(((t - zoom_hi) / range) * flank);
+        return std::clamp(col, center_start + center, W - 1);
+      }
+      // Center: maps [zoom_lo, zoom_hi] to [center_start, center_start+center)
+      float range = zoom_hi - zoom_lo;
+      if (range <= 0) return center_start;
+      int col = center_start + static_cast<int>(((t - zoom_lo) / range) * center);
+      return std::clamp(col, center_start, center_start + center - 1);
+    }
+
+    /** @brief Is column x in the dimmed flank area? */
+    bool is_flank(int x) const { return zoomed && (x < flank || x >= center_start + center); }
+
+    /** @brief Get time for a given screen column (for energy lookup) */
+    float col_to_time(int x) const {
+      if (!zoomed) return (static_cast<float>(x) / W) * dur;
+      if (x < flank) return (static_cast<float>(x) / flank) * zoom_lo;
+      if (x >= center_start + center) {
+        float frac = static_cast<float>(x - center_start - center) / flank;
+        return zoom_hi + frac * (dur - zoom_hi);
+      }
+      float frac = static_cast<float>(x - center_start) / center;
+      return zoom_lo + frac * (zoom_hi - zoom_lo);
+    }
+  };
+
   static void draw(const TrackMeta& meta, float pos, bool paused, float nudge) {
     int W = term_width() - 2;
     if (W < 20) W = 20;
     float dur = meta.duration_sec > 0 ? meta.duration_sec : 1;
-    int cursor = std::clamp(static_cast<int>((pos / dur) * W), 0, W - 1);
+    ViewMap vm = ViewMap::calc(W, dur, pos, nudge);
+    int cursor = vm.time_to_col(pos);
 
     std::printf("\033[1;1H");  // top-left
 
@@ -272,66 +356,62 @@ class CueEditor {
     auto name = slash != std::string::npos ? meta.path.substr(slash + 1) : meta.path;
     if (name.size() > 40) name = name.substr(0, 40);
     std::string counter = beat_counter(meta, pos);
-    std::printf("\033[K \033[1m%s\033[0m  %.1f BPM  %s  %s  %s  step:%.2fs\n",
+    std::printf("\033[K \033[1m%s\033[0m  %.1f BPM  %s  %s  %s  step:%.2fs%s\n",
                 name.c_str(), meta.bpm,
                 paused ? "\033[33m⏸\033[0m" : "\033[32m▶\033[0m",
-                fmt(pos).c_str(), counter.c_str(), nudge);
+                fmt(pos).c_str(), counter.c_str(), nudge,
+                vm.zoomed ? "  \033[36m[zoom]\033[0m" : "");
 
     // ── Row 2: help ──
-    std::printf("\033[K \033[2mc=cue p=phrase d=drop i=intro o=outro l/e=loop t=grid | UPPER=del | 1-9=jump | s=save q=quit\033[0m\n");
+    std::printf("\033[K \033[2mc=cue p=phrase d=drop i=intro o=outro l/e=loop t=grid | UPPER=del | 1-9=jump | ↑↓=zoom | s=save q=quit\033[0m\n");
 
-    // ── Row 3: structure markers (intro_end, drop, outro_start, first_beat) ──
+    // ── Row 3: structure markers ──
     std::string row_struct(W, ' ');
-    if (meta.first_beat > 0) {
-      int p = std::clamp(static_cast<int>((meta.first_beat / dur) * W), 0, W - 1);
-      row_struct[p] = 'T';
-    }
+    auto place_marker = [&](float t, char ch) {
+      int p = vm.time_to_col(t);
+      if (p >= 0 && p < W) row_struct[p] = ch;
+    };
+    if (meta.first_beat > 0) place_marker(meta.first_beat, 'T');
     for (auto& c : meta.cues) {
-      int p = std::clamp(static_cast<int>((c.pos / dur) * W), 0, W - 1);
-      if (c.type == "intro_end") row_struct[p] = 'I';
-      else if (c.type == "drop") row_struct[p] = 'D';
-      else if (c.type == "outro_start") row_struct[p] = 'O';
-      else if (c.type == "breakdown") row_struct[p] = 'B';
+      if (c.type == "intro_end") place_marker(c.pos, 'I');
+      else if (c.type == "drop") place_marker(c.pos, 'D');
+      else if (c.type == "outro_start") place_marker(c.pos, 'O');
+      else if (c.type == "breakdown") place_marker(c.pos, 'B');
     }
     std::printf("\033[K \033[35m%s\033[0m\n", row_struct.c_str());
 
-    // ── Row 4: cue markers (cue1, cue2, ...) ──
+    // ── Row 4: cue markers ──
     std::string row_cues(W, ' ');
     for (auto& c : meta.cues) {
       if (c.type.rfind("cue", 0) == 0 && c.type.size() <= 5) {
-        int p = std::clamp(static_cast<int>((c.pos / dur) * W), 0, W - 1);
-        row_cues[p] = c.type.back();  // show the number
+        int p = vm.time_to_col(c.pos);
+        if (p >= 0 && p < W) row_cues[p] = c.type.back();
       }
     }
     std::printf("\033[K \033[36m%s\033[0m\n", row_cues.c_str());
 
-    // ── Row 5: phrase markers ──
+    // ── Row 5: phrase + loop markers ──
     std::string row_phrase(W, ' ');
     for (auto& c : meta.cues) {
       if (c.type.rfind("phrase", 0) == 0) {
-        int p = std::clamp(static_cast<int>((c.pos / dur) * W), 0, W - 1);
-        row_phrase[p] = '|';
+        int p = vm.time_to_col(c.pos);
+        if (p >= 0 && p < W) row_phrase[p] = '|';
       }
     }
     for (auto& l : meta.loops) {
-      if (l.start > 0) {
-        int p = std::clamp(static_cast<int>((l.start / dur) * W), 0, W - 1);
-        row_phrase[p] = '[';
-      }
-      if (l.end > 0) {
-        int p = std::clamp(static_cast<int>((l.end / dur) * W), 0, W - 1);
-        row_phrase[p] = ']';
-      }
+      if (l.start > 0) { int p = vm.time_to_col(l.start); if (p >= 0 && p < W) row_phrase[p] = '['; }
+      if (l.end > 0) { int p = vm.time_to_col(l.end); if (p >= 0 && p < W) row_phrase[p] = ']'; }
     }
     std::printf("\033[K \033[33m%s\033[0m\n", row_phrase.c_str());
 
-    // ── Rows 6-10: waveform (5 rows) ──
+    // ── Rows 6-10: waveform (5 rows) with zoom ──
     constexpr int ROWS = 5;
     std::vector<float> col_energy(W, 0.3f);
     if (!meta.energy.empty()) {
       for (int x = 0; x < W; ++x) {
-        float t = (static_cast<float>(x) / W) * meta.energy.size();
-        int idx = std::clamp(static_cast<int>(t), 0, static_cast<int>(meta.energy.size()) - 1);
+        float t = vm.col_to_time(x);
+        float idx_f = (t / dur) * meta.energy.size();
+        int idx = std::clamp(static_cast<int>(idx_f), 0, static_cast<int>(meta.energy.size()) - 1);
         col_energy[x] = meta.energy[idx];
       }
     }
@@ -343,23 +423,36 @@ class CueEditor {
       for (int x = 0; x < W; ++x) {
         float e = col_energy[x];
         bool is_cursor = (x == cursor);
+        bool dim = vm.is_flank(x);
         if (is_cursor) std::printf("\033[7m");
+        else if (dim) std::printf("\033[2m");
         if (e >= row_hi) std::printf("█");
         else if (e > row_lo) {
           static const char* bl[] = {" ","▁","▂","▃","▄","▅","▆","▇","█"};
           int bi = std::clamp(static_cast<int>(((e - row_lo) / (row_hi - row_lo)) * 8), 0, 8);
           std::printf("%s", bl[bi]);
         } else std::printf(" ");
-        if (is_cursor) std::printf("\033[0m");
+        if (is_cursor || dim) std::printf("\033[0m");
       }
       std::printf("\n");
     }
 
     // ── Row 11: time ruler ──
-    std::printf("\033[K %s", fmt(0).c_str());
-    int mid = W / 2 - 3;
-    int end = W - 7;
-    std::printf("%*s%s%*s%s\n", mid - 6, "", fmt(dur / 2).c_str(), end - mid - 5, "", fmt(dur).c_str());
+    if (vm.zoomed) {
+      std::printf("\033[K \033[2m%s\033[0m", fmt(0).c_str());
+      int lf_end = vm.flank - 1;
+      int c_mid = vm.center_start + vm.center / 2 - 3;
+      int rf_start = vm.center_start + vm.center;
+      std::printf("%*s\033[2m%s\033[0m", std::max(1, lf_end - 5), "", fmt(vm.zoom_lo).c_str());
+      std::printf("%*s%s", std::max(1, c_mid - lf_end - 5), "", fmt(pos).c_str());
+      std::printf("%*s\033[2m%s\033[0m", std::max(1, rf_start - c_mid - 6), "", fmt(vm.zoom_hi).c_str());
+      std::printf("%*s\033[2m%s\033[0m\n", std::max(1, W - rf_start - 6), "", fmt(dur).c_str());
+    } else {
+      std::printf("\033[K %s", fmt(0).c_str());
+      int mid = W / 2 - 3;
+      int end = W - 7;
+      std::printf("%*s%s%*s%s\n", mid - 6, "", fmt(dur / 2).c_str(), end - mid - 5, "", fmt(dur).c_str());
+    }
 
     // ── Row 12: cue list ──
     std::printf("\033[K \033[2m");

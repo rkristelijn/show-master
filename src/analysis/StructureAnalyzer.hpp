@@ -187,7 +187,24 @@ class StructureAnalyzer {
     while (fgets(line, sizeof(line), pipe))
       if (strstr(line, "bpm")) bpm = std::strtof(line, nullptr);
     pclose(pipe);
-    return (bpm >= 60 && bpm <= 200) ? bpm : 0;
+    if (bpm < 60 || bpm > 200) return 0;
+
+    // Validate against beat grid to catch harmonic errors
+    // Grid BPM (median of actual beat intervals) is more reliable than aubio tempo
+    auto beats = detect_beat_grid(path);
+    float grid_bpm = bpm_from_beat_grid(beats);
+    if (grid_bpm > 0 && beats.size() > 50) return grid_bpm;  // trust grid for well-detected tracks
+    if (grid_bpm > 0) {
+      float ratio = bpm / grid_bpm;
+      if (ratio > 0.99f && ratio < 1.01f) return bpm;
+      for (float h : {0.5f, 2.0f, 0.75f, 1.333f}) {
+        float corrected = bpm * h;
+        float r = corrected / grid_bpm;
+        if (r > 0.99f && r < 1.01f) return grid_bpm;
+      }
+      return grid_bpm;
+    }
+    return bpm;
   }
 
   static float detect_first_beat(const std::string& path) {
@@ -208,6 +225,22 @@ class StructureAnalyzer {
     }
     pclose(pipe);
     return beats;
+  }
+
+  /** @brief Derive BPM from beat grid using median inter-beat interval. */
+  static float bpm_from_beat_grid(const std::vector<float>& beats) {
+    if (beats.size() < 8) return 0;
+    std::vector<float> intervals;
+    intervals.reserve(beats.size() - 1);
+    for (size_t i = 1; i < beats.size(); ++i) {
+      float dt = beats[i] - beats[i - 1];
+      if (dt > 0.2f && dt < 1.5f) intervals.push_back(dt);
+    }
+    if (intervals.size() < 4) return 0;
+    std::sort(intervals.begin(), intervals.end());
+    float median = intervals[intervals.size() / 2];
+    float bpm = 60.0f / median;
+    return (bpm >= 60 && bpm <= 200) ? bpm : 0;
   }
 
   /** @brief Compute beat density per bar: how many beats land in each bar (0-1) */
@@ -372,86 +405,100 @@ class StructureAnalyzer {
     m.first_beat = best;
   }
 
-  /** @brief Detect cue points from energy transitions.
-   *  Scans energy per bar, finds significant rises (drops) and falls (breakdowns).
-   *  Uses low_energy for kick presence detection. */
+  /** @brief Detect cue points using spectral novelty on the beat grid.
+   *  Uses actual beat positions (not fixed BPM) so tempo changes are handled.
+   *  Phrases are 32 beats (8 bars). We find boundaries by scoring spectral change. */
   static void detect_cues(TrackMeta& m) {
     if (m.energy.size() < 16) return;
     float bar = m.bar_sec();
     int n = static_cast<int>(m.energy.size());
-    bool has_lo = !m.low_energy.empty() && (int)m.low_energy.size() >= n;
-    (void)has_lo;  // reserved for future kick-based detection
 
-    // Smooth energy with 4-bar window
-    std::vector<float> sm(n);
-    for (int i = 0; i < n; ++i) {
-      float s = 0; int c = 0;
-      for (int j = std::max(0, i - 1); j <= std::min(n - 1, i + 2); ++j) { s += m.energy[j]; c++; }
-      sm[i] = s / c;
+    // ── Phase 1: Spectral novelty per bar ──
+    // Uses existing per-band energy to compute novelty (how much changes between bars)
+    std::vector<float> novelty(n, 0);
+    bool has_bands = !m.low_energy.empty() && (int)m.low_energy.size() >= n
+                  && !m.mid_energy.empty() && (int)m.mid_energy.size() >= n
+                  && !m.high_energy.empty() && (int)m.high_energy.size() >= n;
+
+    for (int i = 1; i < n; ++i) {
+      if (has_bands) {
+        // Weighted spectral flux: bass changes are strongest phrase indicators
+        float dl = std::max(0.0f, m.low_energy[i] - m.low_energy[i-1]);
+        float dm = std::max(0.0f, m.mid_energy[i] - m.mid_energy[i-1]);
+        float dh = std::max(0.0f, m.high_energy[i] - m.high_energy[i-1]);
+        novelty[i] = dl * 2.0f + dm * 1.0f + dh * 1.5f;  // bass + crash weighted
+      } else {
+        novelty[i] = std::max(0.0f, m.energy[i] - m.energy[i-1]);
+      }
     }
 
-    // Find all significant transitions: compare 4-bar windows
-    struct Edge { int bar; float delta; float after; };
-    std::vector<Edge> edges;
-    for (int i = 4; i < n - 2; ++i) {
-      float before = (sm[i-4] + sm[i-3] + sm[i-2] + sm[i-1]) / 4;
-      float after = (sm[i] + sm[i+1] + std::min(sm[i], sm[std::min(i+2, n-1)])) / 3;
-      float delta = after - before;
-      if (std::abs(delta) > 0.15f)
-        edges.push_back({i, delta, after});
+    // ── Phase 2: Score every possible 8-bar (phrase) grid ──
+    // Try all offsets 0..7 bars from first bar, pick the one with highest
+    // cumulative novelty at phrase boundaries
+    int phrase_bars = 8;
+    float best_score = -1;
+    int best_offset = 0;
+
+    for (int offset = 0; offset < phrase_bars && offset < n; ++offset) {
+      float score = 0;
+      int count = 0;
+      for (int b = offset; b < n; b += phrase_bars) {
+        score += novelty[b];
+        count++;
+      }
+      if (count > 0) score /= count;
+      if (score > best_score) {
+        best_score = score;
+        best_offset = offset;
+      }
     }
 
-    // Deduplicate: keep strongest edge within 8-bar windows
-    auto dedup = [&](std::vector<Edge>& v) {
-      std::vector<Edge> result;
-      for (auto& e : v) {
-        bool merged = false;
-        for (auto& r : result) {
-          if (std::abs(e.bar - r.bar) < 8) {
-            if (std::abs(e.delta) > std::abs(r.delta)) r = e;
-            merged = true; break;
-          }
+    // ── Phase 3: Classify phrase boundaries by energy context ──
+    // Walk the phrase grid, classify each boundary
+    struct Boundary { int bar; float novelty_score; float energy_before; float energy_after; };
+    std::vector<Boundary> boundaries;
+
+    for (int b = best_offset; b < n; b += phrase_bars) {
+      float e_before = 0, e_after = 0;
+      int cnt_b = 0, cnt_a = 0;
+      for (int j = std::max(0, b - phrase_bars); j < b; ++j) { e_before += m.energy[j]; cnt_b++; }
+      for (int j = b; j < std::min(n, b + phrase_bars); ++j) { e_after += m.energy[j]; cnt_a++; }
+      if (cnt_b > 0) e_before /= cnt_b;
+      if (cnt_a > 0) e_after /= cnt_a;
+      boundaries.push_back({b, novelty[b], e_before, e_after});
+    }
+
+    // ── Phase 4: Assign cue types based on energy transitions ──
+    bool have_intro = false, have_outro = false;
+    float energy_threshold = 0.15f;
+
+    for (auto& bd : boundaries) {
+      float delta = bd.energy_after - bd.energy_before;
+      float t = m.first_beat + bd.bar * bar;
+      if (t < 0 || t > m.duration_sec) continue;
+
+      if (delta > energy_threshold) {
+        // Rising edge
+        if (!have_intro && bd.bar < n / 3) {
+          m.cues.push_back({"intro_end", t});
+          have_intro = true;
+        } else {
+          m.cues.push_back({"drop", t});
         }
-        if (!merged) result.push_back(e);
-      }
-      v = result;
-    };
-
-    std::vector<Edge> rises, falls;
-    for (auto& e : edges) {
-      if (e.delta > 0) rises.push_back(e);
-      else falls.push_back(e);
-    }
-    dedup(rises);
-    dedup(falls);
-
-    // First significant rise = intro_end, rest = drops
-    bool have_intro = false;
-    for (auto& r : rises) {
-      float t = m.snap_to_phrase(m.first_beat + r.bar * bar, 4);
-      if (!have_intro && r.bar < n / 3) {
-        m.cues.push_back({"intro_end", t});
-        have_intro = true;
-      } else {
-        m.cues.push_back({"drop", t});
-      }
-    }
-
-    // Falls = breakdowns (before last third) or outro_start (last third)
-    bool have_outro = false;
-    for (auto& f : falls) {
-      float t = m.snap_to_phrase(m.first_beat + f.bar * bar, 4);
-      if (f.bar > n * 2 / 3 && !have_outro) {
-        m.cues.push_back({"outro_start", t});
-        have_outro = true;
-      } else {
-        m.cues.push_back({"breakdown", t});
+      } else if (delta < -energy_threshold) {
+        // Falling edge
+        if (bd.bar > n * 2 / 3 && !have_outro) {
+          m.cues.push_back({"outro_start", t});
+          have_outro = true;
+        } else {
+          m.cues.push_back({"breakdown", t});
+        }
       }
     }
 
     // Defaults
     if (!have_intro) m.cues.push_back({"intro_end", m.first_beat});
-    if (!have_outro) m.cues.push_back({"outro_start", m.snap_to_phrase(m.duration_sec - 16 * bar, 8)});
+    if (!have_outro) m.cues.push_back({"outro_start", m.first_beat + (n - phrase_bars) * bar});
 
     std::sort(m.cues.begin(), m.cues.end(),
               [](const Cue& a, const Cue& b) { return a.pos < b.pos; });

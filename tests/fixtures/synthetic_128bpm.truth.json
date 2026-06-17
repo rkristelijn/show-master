@@ -1,0 +1,34 @@
+{
+  "bpm": 128.0,
+  "first_beat": 0.0,
+  "duration": 120.0,
+  "phrase_sec": 15.0,
+  "phrase_boundaries": [
+    0.0,
+    15.0,
+    30.0,
+    45.0,
+    60.0,
+    75.0,
+    90.0,
+    105.0
+  ],
+  "structure": [
+    {
+      "type": "drop",
+      "pos": 30.0
+    },
+    {
+      "type": "breakdown",
+      "pos": 60.0
+    },
+    {
+      "type": "drop",
+      "pos": 75.0
+    },
+    {
+      "type": "outro_start",
+      "pos": 105.0
+    }
+  ]
+}

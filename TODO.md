@@ -1,10 +1,14 @@
 # TODO
 
 ## Build
-- [ ] Fix duplicate `_main` symbol: tui_main.cpp and main.cpp link together in cpm check — need separate build targets
+- [ ] Fix `cpm build` — currently fails on duplicate `_main` (tui_main.cpp + main.cpp linked together). Need Makefile or cpm config that builds separate binaries
+- [ ] Stop using manual `clang++` command — everything via `cpm build`
 
 ## CueEditor
 - [ ] Waveform graph does not scale when zooming in
+
+## Testing
+- [ ] Port tests/generate_fixtures.py and tests/test_phrase_detection.py to C++ (keep single-language codebase)
 
 ## Score → 100/100
 
