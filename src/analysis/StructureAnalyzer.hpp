@@ -227,13 +227,16 @@ class StructureAnalyzer {
     return beats;
   }
 
-  /** @brief Derive BPM from beat grid using median inter-beat interval. */
+  /** @brief Derive BPM from beat grid using median of 4-beat (1 bar) spans.
+   *  Per-beat intervals are biased short (onset detection triggers early).
+   *  Measuring over 4 beats cancels this jitter. */
   static float bpm_from_beat_grid(const std::vector<float>& beats) {
-    if (beats.size() < 8) return 0;
+    if (beats.size() < 16) return 0;
+    constexpr int SPAN = 4;  // measure over 1-bar spans
     std::vector<float> intervals;
-    intervals.reserve(beats.size() - 1);
-    for (size_t i = 1; i < beats.size(); ++i) {
-      float dt = beats[i] - beats[i - 1];
+    intervals.reserve(beats.size() - SPAN);
+    for (size_t i = SPAN; i < beats.size(); ++i) {
+      float dt = (beats[i] - beats[i - SPAN]) / SPAN;
       if (dt > 0.2f && dt < 1.5f) intervals.push_back(dt);
     }
     if (intervals.size() < 4) return 0;
@@ -380,29 +383,13 @@ class StructureAnalyzer {
     if (anchor_pos <= 0) return;
 
     float beat_sec = 60.0f / m.bpm;
-    // Anchor on 32-beat phrases (8 bars) — standard EDM structure
     float phrase_sec = beat_sec * 32;
 
-    // Compute new first_beat by extrapolating backward from anchor
-    // anchor = new_first_beat + N * phrase_sec, solve for new_first_beat in [0, phrase_sec)
-    float remainder = std::fmod(anchor_pos, phrase_sec);
-    // new_first_beat should be the remainder (the fractional phrase offset)
-    float new_fb = remainder;
-    // Ensure it's before the anchor
-    while (new_fb > anchor_pos) new_fb -= phrase_sec;
-    // Ensure it's positive and reasonable (within first few seconds)
-    while (new_fb < 0) new_fb += phrase_sec;
-    // Pick the closest candidate to aubio's first_beat within one beat
-    // Try new_fb, new_fb - phrase_sec, new_fb + phrase_sec
-    float best = new_fb;
-    float best_dist = 999;
-    for (float candidate : {new_fb, new_fb - phrase_sec, new_fb + phrase_sec}) {
-      if (candidate < 0 || candidate > 5.0f) continue;  // must be in first 5 seconds
-      float dist = std::abs(candidate - m.first_beat);
-      if (dist < best_dist) { best_dist = dist; best = candidate; }
-    }
-
-    m.first_beat = best;
+    // first_beat = anchor_pos mod phrase_sec (the phase offset)
+    float fb = std::fmod(anchor_pos, phrase_sec);
+    // Ensure it's in [0, phrase_sec)
+    if (fb < 0) fb += phrase_sec;
+    m.first_beat = fb;
   }
 
   /** @brief Detect cue points using spectral novelty on the beat grid.

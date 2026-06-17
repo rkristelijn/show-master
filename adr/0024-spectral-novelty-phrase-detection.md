@@ -13,15 +13,29 @@ Manual testing with ground-truth cue points revealed:
 
 ## Decision
 
-1. **BPM from beat grid**: Derive BPM from median inter-beat interval of `aubio beat` output rather than trusting `aubio tempo`. The grid is a direct measurement; tempo is a statistical estimate prone to harmonic errors (2x, 3/4x).
+### Phase 1 (implemented): Grid-based BPM
+1. **BPM from beat grid**: Derive BPM from median of 4-beat spans of `aubio beat` output rather than trusting `aubio tempo`. Longer spans cancel onset-detection jitter.
 
 2. **Spectral novelty scoring**: Compute per-bar spectral flux (weighted: bass×2, highs×1.5, mids×1). High values indicate something new started — crash, kick entry, layer change.
 
-3. **Grid-aligned phrase detection**: Try all 8 possible bar-offsets for an 8-bar phrase grid. Pick the offset that maximizes cumulative novelty at boundaries. This finds the "true" downbeat alignment automatically.
+3. **Grid-aligned phrase detection**: Try all 8 possible bar-offsets for an 8-bar phrase grid. Pick the offset that maximizes cumulative novelty at boundaries.
 
-4. **Beat-grid-based timing**: Use actual beat positions from aubio (not computed from fixed BPM). This handles tempo changes (e.g. Eric Prydz - Opus accelerates throughout).
+### Phase 2 (next): Iterative anchor-based detection
+Mirroring how a human DJ analyzes a track:
 
-5. **Assumptions**: 4/4 time, 8 bars = 1 phrase = 32 beats. Non-4/4 tracks deferred.
+1. **Find first kick** — detect first low-frequency onset as anchor point
+2. **Estimate local BPM** — from beat grid around the anchor
+3. **Project phrase grid** — anchor + N×32 beats forward
+4. **Validate each boundary** — score novelty/energy change at projected positions
+5. **Confirmed boundaries become new anchors** — giving more precise local BPM
+6. **Iterate** — recompute BPM between confirmed anchors, fill gaps
+
+Key insight: BPM is **local**, not global. A track may accelerate (Eric Prydz - Opus) or have micro-timing variations. By working anchor-to-anchor, we automatically handle this.
+
+### Assumptions
+- 4/4 time signature (covers 99% of EDM)
+- 1 phrase = 8 bars = 32 beats
+- Non-4/4 tracks (7/8 etc.) deferred to future work
 
 ## Consequences
 
