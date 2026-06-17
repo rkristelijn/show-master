@@ -1,6 +1,7 @@
 # ADR-0025: Single Language — C++ Only
 
 ## Status
+
 Accepted
 
 ## Context
@@ -12,6 +13,7 @@ The project is a C++20 codebase. During development of phrase detection tests, P
 All production code and tests must be in C++. Python scripts are acceptable as **temporary scaffolding** during development but must be ported to C++ before merging to main.
 
 Rationale:
+
 - Single build toolchain (cpm handles everything)
 - Tests run via `cpm test` without extra dependencies
 - No Python version/venv issues

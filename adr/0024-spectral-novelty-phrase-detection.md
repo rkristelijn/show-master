@@ -1,6 +1,7 @@
 # ADR-0024: Spectral Novelty Phrase Detection
 
 ## Status
+
 Accepted
 
 ## Context
@@ -8,12 +9,14 @@ Accepted
 The previous phrase/cue detection relied solely on energy envelope transitions (big rises = drops, big falls = breakdowns). This works for macro-structure (intro→drop→outro) but fails to detect phrase boundaries **within** a section where energy is stable.
 
 Manual testing with ground-truth cue points revealed:
+
 - Aubio's `tempo` command gives inaccurate BPM (126.19 vs actual 123-125), causing grid drift
 - Phrase boundaries inside a high-energy section (e.g. between two drops) have no significant energy change — they're marked by spectral events: crash cymbals, drum fills, new layers entering
 
 ## Decision
 
 ### Phase 1 (implemented): Grid-based BPM
+
 1. **BPM from beat grid**: Derive BPM from median of 4-beat spans of `aubio beat` output rather than trusting `aubio tempo`. Longer spans cancel onset-detection jitter.
 
 2. **Spectral novelty scoring**: Compute per-bar spectral flux (weighted: bass×2, highs×1.5, mids×1). High values indicate something new started — crash, kick entry, layer change.
@@ -21,6 +24,7 @@ Manual testing with ground-truth cue points revealed:
 3. **Grid-aligned phrase detection**: Try all 8 possible bar-offsets for an 8-bar phrase grid. Pick the offset that maximizes cumulative novelty at boundaries.
 
 ### Phase 2 (next): Iterative anchor-based detection
+
 Mirroring how a human DJ analyzes a track:
 
 1. **Find first kick** — detect first low-frequency onset as anchor point
@@ -33,6 +37,7 @@ Mirroring how a human DJ analyzes a track:
 Key insight: BPM is **local**, not global. A track may accelerate (Eric Prydz - Opus) or have micro-timing variations. By working anchor-to-anchor, we automatically handle this.
 
 ### Assumptions
+
 - 4/4 time signature (covers 99% of EDM)
 - 1 phrase = 8 bars = 32 beats
 - Non-4/4 tracks (7/8 etc.) deferred to future work
