@@ -233,6 +233,13 @@ class MixPlanner {
     if (set_pos > 0.6f) {
       return transitions::bass_swap();
     }
+    // Early/mid set: vary between eq_fade and bass_swap based on energy
+    if (set_pos > 0.3f && outgoing.intensity > 0.0f) {
+      std::uniform_int_distribution<int> d(0, 2);
+      int r = d(rng);
+      if (r == 0) return transitions::bass_swap();
+      if (r == 1) return transitions::filter_sweep();
+    }
     // Default: eq fade
     return transitions::eq_fade();
   }

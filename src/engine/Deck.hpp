@@ -30,6 +30,7 @@ class Deck {
   void seek_to(float seconds) {
     size_t frame = static_cast<size_t>(seconds * buffer_.sample_rate);
     pos_ = std::min(frame, buffer_.total_frames);
+    stretch_.reset();
   }
   bool is_playing() const { return playing_; }
   bool is_loaded() const { return !buffer_.samples.empty(); }
@@ -80,9 +81,10 @@ class Deck {
 
     int ch = buffer_.channels;
 
-    // Bypass stretch when rate is ~1.0 (passthrough)
-    if (rate_ > 0.99f && rate_ < 1.01f) {
-      return render_passthrough(output, frames_requested);
+    // For small rate differences (±4%), use simple resampling (pitch shifts with speed,
+    // like a vinyl pitch slider). This keeps timing exact — no stretch buffer latency.
+    if (rate_ > 0.96f && rate_ < 1.04f) {
+      return render_resampled(output, frames_requested);
     }
 
     size_t frames_written = 0;
@@ -200,6 +202,34 @@ class Deck {
     if (is_finished() && !(loop_end_ > loop_start_)) playing_ = false;
     apply_eq(output, frames);
     return frames;
+  }
+
+  /** @brief Simple resampling: reads source at rate_, pitch shifts with speed.
+   *  Timing is exact — pos_ advances by exactly frames_requested * rate_. */
+  size_t render_resampled(float* output, size_t frames_requested) {
+    int ch = buffer_.channels;
+    float g = gain_;
+    size_t frames_written = 0;
+
+    for (size_t i = 0; i < frames_requested; ++i) {
+      float src_pos = pos_ + i * rate_;
+      size_t idx = static_cast<size_t>(src_pos);
+      if (idx + 1 >= buffer_.total_frames) break;
+      float frac = src_pos - idx;
+      for (int c = 0; c < ch; ++c) {
+        float s0 = channels_[c][idx];
+        float s1 = channels_[c][idx + 1];
+        output[i * ch + c] = (s0 + (s1 - s0) * frac) * g;
+      }
+      frames_written++;
+    }
+
+    pos_ += static_cast<size_t>(frames_written * rate_);
+    check_loop();
+    zero_fill(output, frames_written, frames_requested);
+    if (is_finished() && !(loop_end_ > loop_start_)) playing_ = false;
+    apply_eq(output, frames_written);
+    return frames_written;
   }
 
   void deinterleave() {

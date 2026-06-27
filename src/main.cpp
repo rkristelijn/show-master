@@ -169,11 +169,27 @@ struct RawTerminal {
     }
   }
   ~RawTerminal() { disable(); }
-  // Returns 0 if no input, else the character
+  // Returns 0 if no input, printable char, or special codes for arrows
+  static constexpr char KEY_RIGHT = 1;
+  static constexpr char KEY_LEFT = 2;
+  static constexpr char KEY_UP = 3;
+  static constexpr char KEY_DOWN = 4;
   char poll() {
     char c = 0;
-    if (read(STDIN_FILENO, &c, 1) == 1) return c;
-    return 0;
+    if (read(STDIN_FILENO, &c, 1) != 1) return 0;
+    if (c == '\x1b') {
+      char seq[2];
+      if (read(STDIN_FILENO, &seq[0], 1) != 1) return c;
+      if (read(STDIN_FILENO, &seq[1], 1) != 1) return c;
+      if (seq[0] == '[') {
+        if (seq[1] == 'C') return KEY_RIGHT;
+        if (seq[1] == 'D') return KEY_LEFT;
+        if (seq[1] == 'A') return KEY_UP;
+        if (seq[1] == 'B') return KEY_DOWN;
+      }
+      return c;
+    }
+    return c;
   }
 };
 
@@ -196,7 +212,7 @@ static std::string json_num(const std::string& k, float v) {
 }
 static std::string json_int(const std::string& k, int v) { return "\"" + k + "\":" + std::to_string(v); }
 
-static int cmd_play(const std::string& dir, float target_bpm, bool demo = false) {
+static int cmd_play(const std::string& dir, float target_bpm, bool demo = false, float skip_ratio = 0) {
   auto tracks = load_library(dir);
   if (tracks.empty()) {
     std::cerr << "No analyzed tracks. Run: show-master scan\n";
@@ -240,7 +256,7 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
 
   RawTerminal term;
   term.enable();
-  std::cout << "Controls: [s]kip  [d]eeper  [h]arder  [m]elodic  [?]status  Ctrl+C=quit\n" << std::endl;
+  std::cout << "Controls: [s]kip  [→/←]phrase  [d]eeper  [h]arder  [m]elodic  [?]status  Ctrl+C=quit\n" << std::endl;
 
   size_t step_idx = 0;
   auto& first_track = tracks[plan.steps[0].track_idx];
@@ -264,6 +280,16 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
   play_dur = std::max(phrase_sec, std::floor(play_dur / phrase_sec) * phrase_sec);
   if (demo) play_dur = std::min(play_dur, 30.0f);
 
+  // If --skip: seek near mix_out so transition comes quickly
+  if (skip_ratio > 0) {
+    float skip_to = first_track.mix_out - trans_lead - phrase_sec * 2;
+    if (skip_to > first_track.first_beat) {
+      auto* deck = engine.raw_deck_a();
+      if (deck) deck->seek_to(skip_to);
+    }
+    play_dur = phrase_sec * 2;
+  }
+
   auto play_start = std::chrono::steady_clock::now();
   auto mix_start = play_start;
   auto last_plan_emit = play_start;
@@ -276,7 +302,26 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
     auto now = std::chrono::steady_clock::now();
     float elapsed = std::chrono::duration<float>(now - play_start).count();
 
-    if (state == PLAYING && elapsed >= play_dur && step_idx + 1 < plan.steps.size()) {
+    // Check transition trigger based on actual deck position (not just wall clock)
+    bool should_transition = false;
+    if (state == PLAYING && step_idx + 1 < plan.steps.size()) {
+      auto* active = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
+      if (active) {
+        auto& cur_track = tracks[plan.steps[step_idx].track_idx];
+        float pos = active->position_sec();
+        float trans_bars_f = plan.steps[step_idx].transition.bars > 0 ? plan.steps[step_idx].transition.bars : 32;
+        float src_bar_sec = 60.0f / cur_track.bpm * 4.0f;
+        float trigger_pos = cur_track.mix_out - trans_bars_f * src_bar_sec;
+        // Snap trigger to phrase boundary
+        float src_phrase_sec = src_bar_sec * 8.0f;
+        trigger_pos = cur_track.first_beat + std::floor((trigger_pos - cur_track.first_beat) / src_phrase_sec) * src_phrase_sec;
+        if (pos >= trigger_pos) should_transition = true;
+      }
+      // Fallback: wall clock (for skip mode etc.)
+      if (elapsed >= play_dur) should_transition = true;
+    }
+
+    if (should_transition) {
       // === START TRANSITION on phrase boundary ===
       auto& cur = plan.steps[step_idx];
       auto& nxt = plan.steps[step_idx + 1];
@@ -293,20 +338,20 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
                 << "s)" << std::endl;
       std::cout << "▶ " << next_track.artist << " - " << next_track.title << std::endl;
 
-      // Load incoming track, start at first_beat with phase-lock to outgoing deck
+      // Load incoming track, phase-locked to outgoing deck's beat grid
       auto* out_deck = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
-      float phase_offset = 0;
+      float cue_pos = next_track.mix_in;
+
       if (out_deck) {
-        // Get outgoing deck's position in its beat grid
-        float out_pos = out_deck->position_sec();
-        float out_beat_sec = 60.0f / (cur.play_bpm / cur.playback_rate);  // source BPM beat duration
-        float out_phase = std::fmod(out_pos, out_beat_sec * 4);           // phase within bar (source time)
-        // Incoming track: offset first_beat so bars align
+        // Snap cue_pos to nearest bar boundary (downbeat) of incoming track
         float in_beat_sec = 60.0f / next_track.bpm;
-        float in_bar_sec = in_beat_sec * 4;
-        phase_offset = std::fmod(out_phase / out_beat_sec * in_beat_sec, in_bar_sec);
+        float in_bar_sec = in_beat_sec * 4.0f;
+        float beats_from_first = (next_track.mix_in - next_track.first_beat) / in_beat_sec;
+        // Round to nearest multiple of 4 (bar boundary)
+        float bar_aligned_beats = std::round(beats_from_first / 4.0f) * 4.0f;
+        cue_pos = next_track.first_beat + bar_aligned_beats * in_beat_sec;
+        if (cue_pos < next_track.first_beat) cue_pos += in_bar_sec;
       }
-      float cue_pos = next_track.first_beat + phase_offset;
 
       if (on_a)
         engine.load_deck_b(next_track.path, nxt.playback_rate, cue_pos);
@@ -315,14 +360,13 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
 
       auto* incoming = on_a ? engine.raw_deck_b() : engine.raw_deck_a();
       if (incoming) {
-        incoming->set_eq_low(0.3f);
+        incoming->set_eq_low(0.0f);
         incoming->set_eq_mid(0.0f);
         incoming->set_eq_high(0.0f);
-        incoming->set_gain(0.7f);
+        incoming->set_gain(0.8f);
       }
 
-      // EQ targets for smooth interpolation (reserved for future use)
-      engine.set_crossfade(0.5f);
+      // Both decks audible — crossfade to center, EQ does the actual mix
       state = MIXING;
       mix_start = now;
     }
@@ -331,47 +375,30 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
       float mix_elapsed = std::chrono::duration<float>(now - mix_start).count();
       float p = std::clamp(mix_elapsed / mix_dur, 0.0f, 1.0f);
 
-      // Smooth EQ: compute targets every frame, lerp toward them
+      // Crossfade: smooth transition from outgoing to incoming
+      float target_cf = on_a ? p : (1.0f - p);
+      engine.set_crossfade(target_cf);
+
+      // Smooth EQ automation — use transition curves
       auto* outgoing = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
       auto* incoming_d = on_a ? engine.raw_deck_b() : engine.raw_deck_a();
 
       if (outgoing && incoming_d) {
-        float out_lo, out_mid, out_hi, out_gain;
-        float in_lo, in_mid, in_hi, in_gain;
+        auto& cur_trans = plan.steps[step_idx].transition;
+        auto a_eq = cur_trans.a_at(p);
+        auto b_eq = cur_trans.b_at(p);
 
-        if (p < 0.5f) {
-          out_lo = 1.0f - p * 0.8f;
-          out_mid = 1.0f;
-          out_hi = 1.0f;
-          out_gain = 1.0f;
-          in_lo = 0.3f + p * 1.0f;
-          in_mid = p * 0.6f;
-          in_hi = p * 0.4f;
-          in_gain = 0.7f + p * 0.3f;
-        } else {
-          float q = (p - 0.5f) * 2.0f;
-          out_lo = 0.6f - q * 0.6f;
-          out_mid = 1.0f - q * 0.8f;
-          out_hi = 1.0f - q * 0.7f;
-          out_gain = 1.0f - q * 0.7f;
-          in_lo = 0.8f + q * 0.2f;
-          in_mid = 0.3f + q * 0.7f;
-          in_hi = 0.2f + q * 0.8f;
-          in_gain = 1.0f;
-        }
-
-        // Smooth lerp: move 20% toward target each frame (~10ms * 0.2 = smooth over ~50ms)
-        auto lerp = [](float cur, float target) { return cur + (target - cur) * 0.2f; };
-        outgoing->set_eq_low(lerp(outgoing->eq_low(), out_lo));
-        outgoing->set_eq_mid(lerp(outgoing->eq_mid(), out_mid));
-        outgoing->set_eq_high(lerp(outgoing->eq_high(), out_hi));
-        outgoing->set_gain(lerp(outgoing->gain(), out_gain));
-        incoming_d->set_eq_low(lerp(incoming_d->eq_low(), in_lo));
-        incoming_d->set_eq_mid(lerp(incoming_d->eq_mid(), in_mid));
-        incoming_d->set_eq_high(lerp(incoming_d->eq_high(), in_hi));
-        incoming_d->set_gain(lerp(incoming_d->gain(), in_gain));
+        // Very smooth lerp: 5% per frame (~10ms intervals → smooth over ~200ms)
+        auto lerp = [](float cur, float target) { return cur + (target - cur) * 0.05f; };
+        outgoing->set_eq_low(lerp(outgoing->eq_low(), a_eq.low));
+        outgoing->set_eq_mid(lerp(outgoing->eq_mid(), a_eq.mid));
+        outgoing->set_eq_high(lerp(outgoing->eq_high(), a_eq.high));
+        outgoing->set_gain(lerp(outgoing->gain(), a_eq.gain));
+        incoming_d->set_eq_low(lerp(incoming_d->eq_low(), b_eq.low));
+        incoming_d->set_eq_mid(lerp(incoming_d->eq_mid(), b_eq.mid));
+        incoming_d->set_eq_high(lerp(incoming_d->eq_high(), b_eq.high));
+        incoming_d->set_gain(lerp(incoming_d->gain(), b_eq.gain));
       }
-
       int current_phrase = static_cast<int>(mix_elapsed / phrase_sec);
       current_phrase = std::min(current_phrase, mix_total_phrases);
 
@@ -463,14 +490,95 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false)
         }
       } else if (key == '?') {
         // Status
-        auto& ct = tracks[plan.steps[step_idx].track_idx];
-        std::cout << "📊 Track " << step_idx + 1 << "/" << plan.steps.size() << "  " << ct.artist << " - " << ct.title
+        auto& ct2 = tracks[plan.steps[step_idx].track_idx];
+        std::cout << "📊 Track " << step_idx + 1 << "/" << plan.steps.size() << "  " << ct2.artist << " - " << ct2.title
                   << "  BPM:" << plan.steps[step_idx].play_bpm << "  State:" << (state == PLAYING ? "playing" : "mixing") << std::endl;
         if (step_idx + 1 < plan.steps.size()) {
           auto& nt = tracks[plan.steps[step_idx + 1].track_idx];
           std::cout << "   Next: " << nt.artist << " - " << nt.title << std::endl;
         }
+      } else if (key == RawTerminal::KEY_RIGHT) {
+        // Skip forward one phrase (32 beats)
+        auto* active = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
+        if (active) {
+          auto& ct2 = tracks[plan.steps[step_idx].track_idx];
+          float src_phrase = 60.0f / ct2.bpm * 4.0f * 8.0f;
+          float pos = active->position_sec();
+          float next_phrase = ct2.first_beat + std::ceil((pos - ct2.first_beat) / src_phrase) * src_phrase;
+          if (next_phrase <= pos + 0.1f) next_phrase += src_phrase;
+          active->seek_to(next_phrase);
+          std::cout << "⏩ →phrase " << fmt_time(next_phrase) << std::endl;
+        }
+      } else if (key == RawTerminal::KEY_LEFT) {
+        // Skip back to start of current/previous phrase
+        auto* active = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
+        if (active) {
+          auto& ct2 = tracks[plan.steps[step_idx].track_idx];
+          float src_phrase = 60.0f / ct2.bpm * 4.0f * 8.0f;
+          float pos = active->position_sec();
+          float cur_phrase_start = ct2.first_beat + std::floor((pos - ct2.first_beat) / src_phrase) * src_phrase;
+          if (pos - cur_phrase_start < 1.0f) cur_phrase_start -= src_phrase;
+          if (cur_phrase_start < ct2.first_beat) cur_phrase_start = ct2.first_beat;
+          active->seek_to(cur_phrase_start);
+          std::cout << "⏪ ←phrase " << fmt_time(cur_phrase_start) << std::endl;
+        }
       }
+    }
+
+    // === INLINE BEAT VISUALIZER ===
+    {
+      auto* da = engine.raw_deck_a();
+      auto* db = engine.raw_deck_b();
+      auto& ct = tracks[plan.steps[step_idx].track_idx];
+      float src_bpm = ct.bpm;
+
+      auto beat_info = [&](show_master::Deck* deck, float bpm, float first_beat, float rate) -> std::string {
+        if (!deck || !deck->is_playing()) return " ·····|·····|·····|·····|·····|·····|·····|····· ";
+        float pos = deck->position_sec();
+        float bs = 60.0f / bpm;
+        float beats_from_first = (pos - first_beat) / bs;
+        int beat = ((int)std::floor(beats_from_first) % 32 + 32) % 32;
+        int bar = beat / 4;
+        int beat_in_bar = beat % 4;
+        float frac = beats_from_first - std::floor(beats_from_first);
+        // Dot size: ⬤ = on downbeat, ● = on beat, ◦ = between beats
+        std::string dot;
+        if (frac < 0.08f || frac > 0.92f)
+          dot = (beat_in_bar == 0) ? "⬤" : "●";
+        else
+          dot = "◦";
+        // Show position in 8 bars: always show where we are
+        std::string vis = " ";
+        for (int b = 0; b < 8; ++b) {
+          for (int i = 0; i < 4; ++i) {
+            if (b == bar && i == beat_in_bar)
+              vis += dot;
+            else
+              vis += "·";
+          }
+          if (b < 7) vis += "|";
+        }
+        vis += " ";
+        return vis;
+      };
+
+      // Deck A
+      std::string a_vis = beat_info(da, ct.bpm, ct.first_beat, plan.steps[step_idx].playback_rate);
+
+      // Deck B
+      std::string b_vis = "  -------- --------  ";
+      if (state == MIXING && step_idx + 1 < plan.steps.size()) {
+        auto& nt = tracks[plan.steps[step_idx + 1].track_idx];
+        auto* b_deck = on_a ? db : da;
+        b_vis = beat_info(b_deck, nt.bpm, nt.first_beat, plan.steps[step_idx + 1].playback_rate);
+      }
+
+      // Print single line with carriage return (overwrites)
+      float cf = engine.crossfade();
+      printf("\r  A:%s  B:%s  CF:%.0f%%  %s  ",
+             a_vis.c_str(), b_vis.c_str(), cf * 100.0f,
+             state == MIXING ? "MIX" : "PLAY");
+      fflush(stdout);
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -587,6 +695,7 @@ int main(int argc, char* argv[]) {
   std::string cmd;
   float bpm = 0;
   bool demo = false;
+  float skip_ratio = 0;
 
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "scan"))
@@ -601,6 +710,8 @@ int main(int argc, char* argv[]) {
       cmd = "cue";
     else if (!std::strcmp(argv[i], "--demo"))
       demo = true;
+    else if (!std::strcmp(argv[i], "--skip"))
+      skip_ratio = 0.75f;
     else if ((!std::strcmp(argv[i], "--bpm") || !std::strcmp(argv[i], "-b")) && i + 1 < argc)
       bpm = std::stof(argv[++i]);
     else if (argv[i][0] != '-')
@@ -615,7 +726,7 @@ int main(int argc, char* argv[]) {
   if (cmd == "list") return cmd_list(dir);
   if (cmd == "dupes") return cmd_dupes(dir);
   if (cmd == "cue") return show_master::CueEditor::run(dir);
-  if (cmd == "play") return cmd_play(dir, bpm, demo);
+  if (cmd == "play") return cmd_play(dir, bpm, demo, skip_ratio);
 
   // Default: auto scan if needed, then play
   auto files = show_master::DirectoryScanner::find_files(dir);
@@ -629,5 +740,5 @@ int main(int argc, char* argv[]) {
     cmd_scan(dir);
     std::cout << std::endl;
   }
-  return cmd_play(dir, bpm, demo);
+  return cmd_play(dir, bpm, demo, skip_ratio);
 }

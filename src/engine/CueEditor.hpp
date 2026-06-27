@@ -118,9 +118,11 @@ class CueEditor {
         // ── SET cue points (lowercase) ──
         else if (c == 'c') { add_numbered(meta, "cue", pos); }
         else if (c == 'p') { add_numbered(meta, "phrase", pos); }
-        else if (c == 'd') { set_unique(meta, "drop", pos); }
-        else if (c == 'i') { set_unique(meta, "intro_end", pos); }
-        else if (c == 'o') { set_unique(meta, "outro_start", pos); }
+        else if (c == '!') { meta.cues.push_back({"outlier", pos}); sort_cues(meta); }
+        else if (c == 'd') { add_numbered(meta, "drop", pos); add_numbered(meta, "cue", pos); }
+        else if (c == 'i') { add_numbered(meta, "intro", pos); add_numbered(meta, "cue", pos); }
+        else if (c == 'o') { add_numbered(meta, "outro", pos); add_numbered(meta, "cue", pos); }
+        else if (c == 'b') { add_numbered(meta, "break", pos); add_numbered(meta, "cue", pos); }
         else if (c == 'l') { set_loop_in(meta, pos); }
         else if (c == 'e') { set_loop_out(meta, pos); }
         else if (c == 't') { meta.first_beat = pos; }
@@ -132,11 +134,22 @@ class CueEditor {
         else if (c == 'O') { del_type(meta, "outro_start"); }
         else if (c == 'L') { if (!meta.loops.empty()) meta.loops.pop_back(); }
         else if (c == 'T') { meta.first_beat = 0; }
-        // ── JUMP to cue by number 1-9 ──
+        // ── JUMP to cue by key (1-9, 0=cuea) ──
         else if (c >= '1' && c <= '9') {
           std::string name = "cue" + std::string(1, c);
           for (auto& cu : meta.cues) {
             if (cu.type == name) {
+              pos = cu.pos;
+              if (paused) apply_loop(deck, pos, LOOP_LEN);
+              else deck.seek_to(pos);
+              break;
+            }
+          }
+        }
+        else if (c == '0') {
+          // Jump to cuea (10th cue)
+          for (auto& cu : meta.cues) {
+            if (cu.type == "cuea") {
               pos = cu.pos;
               if (paused) apply_loop(deck, pos, LOOP_LEN);
               else deck.seek_to(pos);
@@ -199,17 +212,18 @@ class CueEditor {
   }
 
   static void add_numbered(TrackMeta& meta, const std::string& prefix, float pos) {
-    // Find next available number
-    int n = 1;
-    while (true) {
-      std::string name = prefix + std::to_string(n);
+    // Sequence: 1-9, a-z, then A-Z (= 61 slots)
+    static const std::string seq = "123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::string suffix;
+    for (char ch : seq) {
+      std::string name = prefix + std::string(1, ch);
       bool exists = false;
       for (auto& c : meta.cues)
         if (c.type == name) { exists = true; break; }
-      if (!exists) break;
-      ++n;
+      if (!exists) { suffix = std::string(1, ch); break; }
     }
-    meta.cues.push_back({prefix + std::to_string(n), pos});
+    if (suffix.empty()) return;  // all slots full
+    meta.cues.push_back({prefix + suffix, pos});
     sort_cues(meta);
   }
 
@@ -363,7 +377,7 @@ class CueEditor {
                 vm.zoomed ? "  \033[36m[zoom]\033[0m" : "");
 
     // ── Row 2: help ──
-    std::printf("\033[K \033[2mc=cue p=phrase d=drop i=intro o=outro l/e=loop t=grid | UPPER=del | 1-9=jump | ↑↓=zoom | s=save q=quit\033[0m\n");
+    std::printf("\033[K \033[2mc=cue !=outlier p=phrase d=drop i=intro o=outro l/e=loop t=grid | UPPER=del | 1-9,0=jump | ↑↓=zoom | s=save q=quit\033[0m\n");
 
     // ── Row 3: structure markers ──
     std::string row_struct(W, ' ');

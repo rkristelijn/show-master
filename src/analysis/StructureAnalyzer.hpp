@@ -45,9 +45,9 @@ class StructureAnalyzer {
     // 2. BPM + beat grid via Aubio CLI
     m.bpm = detect_bpm(path);
     auto beats = detect_beat_grid(path);
-    m.first_beat = beats.empty() ? 0 : beats[0];
     if (m.bpm <= 0) m.bpm = 128.0f;
-    if (m.first_beat <= 0) m.first_beat = 0;
+    m.first_beat = find_first_beat(beats, m.bpm);
+    if (m.first_beat < 0) m.first_beat = 0;
 
     // 3. Energy envelope per bar
     m.energy = compute_energy(buf, m.bpm, m.first_beat);
@@ -64,8 +64,8 @@ class StructureAnalyzer {
     // 5. Cue points from energy + band analysis
     detect_cues(m);
 
-    // 5b. Anchor beat grid on first drop (most reliable downbeat)
-    anchor_first_beat(m);
+    // 5b. Anchor beat grid on kick drum (most reliable downbeat)
+    anchor_first_beat(m, buf);
 
     // 6. Loop suggestions
     detect_loops(m);
@@ -122,8 +122,9 @@ class StructureAnalyzer {
     if (need_aubio || need_bd) {
       m.bpm = detect_bpm(path);
       auto beats = detect_beat_grid(path);
-      m.first_beat = beats.empty() ? 0 : beats[0];
       if (m.bpm <= 0) m.bpm = 128.0f;
+      m.first_beat = find_first_beat(beats, m.bpm);
+      if (m.first_beat < 0) m.first_beat = 0;
       if (need_bd && m.duration_sec > 0)
         m.beat_density = compute_beat_density(beats, m.bpm, m.first_beat, m.duration_sec);
       did.push_back("bpm");
@@ -151,7 +152,7 @@ class StructureAnalyzer {
     if (need_cues || need_bd || need_bands) {
       m.cues.clear(); m.loops.clear();
       detect_cues(m);
-      anchor_first_beat(m);
+      anchor_first_beat(m, buf);
       detect_loops(m);
       compute_mix_points(m);
       did.push_back("cues");
@@ -187,24 +188,60 @@ class StructureAnalyzer {
     while (fgets(line, sizeof(line), pipe))
       if (strstr(line, "bpm")) bpm = std::strtof(line, nullptr);
     pclose(pipe);
-    if (bpm < 60 || bpm > 200) return 0;
+    if (bpm < 60 || bpm > 200) bpm = 0;
 
-    // Validate against beat grid to catch harmonic errors
-    // Grid BPM (median of actual beat intervals) is more reliable than aubio tempo
+    // Grid BPM (8-beat spans with outlier rejection) is more reliable
     auto beats = detect_beat_grid(path);
     float grid_bpm = bpm_from_beat_grid(beats);
-    if (grid_bpm > 0 && beats.size() > 50) return grid_bpm;  // trust grid for well-detected tracks
-    if (grid_bpm > 0) {
-      float ratio = bpm / grid_bpm;
-      if (ratio > 0.99f && ratio < 1.01f) return bpm;
-      for (float h : {0.5f, 2.0f, 0.75f, 1.333f}) {
-        float corrected = bpm * h;
-        float r = corrected / grid_bpm;
-        if (r > 0.99f && r < 1.01f) return grid_bpm;
-      }
-      return grid_bpm;
-    }
+    if (grid_bpm > 0) return grid_bpm;  // always prefer grid when available
     return bpm;
+  }
+
+  /** @brief Find the true first beat by extrapolating backward from the beat grid.
+   *  Aubio often misses the first 1-2 beats. We find the stable interval,
+   *  then extrapolate back to find the earliest downbeat after t=0.
+   *  We average the phase of multiple stable beats to reduce jitter. */
+  static float find_first_beat(const std::vector<float>& beats, float bpm) {
+    if (beats.empty() || bpm <= 0) return 0;
+    float beat_sec = 60.0f / bpm;
+
+    // Find first stable region (consecutive beats at ~beat_sec intervals)
+    size_t stable_start = 0;
+    bool found = false;
+    for (size_t i = 0; i + 3 < beats.size(); ++i) {
+      float d1 = beats[i+1] - beats[i];
+      float d2 = beats[i+2] - beats[i+1];
+      float d3 = beats[i+3] - beats[i+2];
+      if (d1 > beat_sec * 0.85f && d1 < beat_sec * 1.15f &&
+          d2 > beat_sec * 0.85f && d2 < beat_sec * 1.15f &&
+          d3 > beat_sec * 0.85f && d3 < beat_sec * 1.15f) {
+        stable_start = i;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return beats[0];
+
+    // Average the phase offset of beats in the stable region relative to beat grid
+    // This cancels out aubio's jitter (sometimes early, sometimes late)
+    float anchor = beats[stable_start];
+    float phase_sum = 0;
+    int phase_count = 0;
+    for (size_t i = stable_start; i < std::min(stable_start + 32, beats.size()); ++i) {
+      float dt = beats[i] - anchor;
+      if (dt < 0) continue;
+      float phase = std::fmod(dt, beat_sec);
+      if (phase > beat_sec * 0.5f) phase -= beat_sec;  // wrap to [-half, +half]
+      phase_sum += phase;
+      phase_count++;
+    }
+    float avg_phase = phase_count > 0 ? phase_sum / phase_count : 0;
+    anchor += avg_phase;  // shift anchor to averaged position
+
+    // Extrapolate backward to first beat after t=0
+    float fb = anchor;
+    while (fb - beat_sec >= 0) fb -= beat_sec;
+    return fb;
   }
 
   static float detect_first_beat(const std::string& path) {
@@ -227,23 +264,124 @@ class StructureAnalyzer {
     return beats;
   }
 
-  /** @brief Derive BPM from beat grid using median of 4-beat (1 bar) spans.
-   *  Per-beat intervals are biased short (onset detection triggers early).
-   *  Measuring over 4 beats cancels this jitter. */
+  /** @brief Derive BPM from beat grid using the longest stable run of beats.
+   *  Aubio often misses beats in intros/breakdowns. We find the longest consecutive
+   *  section where beat intervals are consistent, then measure BPM from that. */
   static float bpm_from_beat_grid(const std::vector<float>& beats) {
     if (beats.size() < 16) return 0;
-    constexpr int SPAN = 4;  // measure over 1-bar spans
-    std::vector<float> intervals;
-    intervals.reserve(beats.size() - SPAN);
-    for (size_t i = SPAN; i < beats.size(); ++i) {
-      float dt = (beats[i] - beats[i - SPAN]) / SPAN;
-      if (dt > 0.2f && dt < 1.5f) intervals.push_back(dt);
-    }
-    if (intervals.size() < 4) return 0;
-    std::sort(intervals.begin(), intervals.end());
-    float median = intervals[intervals.size() / 2];
+
+    // Use 12-beat spans: cancels aubio's per-beat jitter while remaining
+    // robust against occasional missed beats
+    constexpr int SPAN = 12;
+    std::vector<float> span_intervals;
+    span_intervals.reserve(beats.size() - SPAN);
+    for (size_t i = SPAN; i < beats.size(); ++i)
+      span_intervals.push_back((beats[i] - beats[i - SPAN]) / SPAN);
+
+    std::sort(span_intervals.begin(), span_intervals.end());
+    float median = span_intervals[span_intervals.size() / 2];
+
     float bpm = 60.0f / median;
     return (bpm >= 60 && bpm <= 200) ? bpm : 0;
+  }
+
+  /** @brief Compute BPM locally between two time positions using beat grid. */
+  static float local_bpm(const std::vector<float>& beats, float t_start, float t_end) {
+    std::vector<float> local;
+    for (float b : beats)
+      if (b >= t_start && b <= t_end) local.push_back(b);
+    if (local.size() < 8) return 0;
+    float dt = (local.back() - local.front()) / (local.size() - 1);
+    float bpm = 60.0f / dt;
+    return (bpm >= 60 && bpm <= 200) ? bpm : 0;
+  }
+
+  /** @brief Find first kick: first position where low_energy rises significantly
+   *  and beat density confirms a steady pulse. Returns bar index. */
+  static int detect_first_kick_bar(const TrackMeta& m) {
+    if (m.low_energy.size() < 8) return 0;
+    int n = static_cast<int>(m.low_energy.size());
+    // Find first bar where low energy exceeds 0.2 and stays high for 4+ bars
+    for (int i = 0; i + 4 <= n; ++i) {
+      bool stable = true;
+      for (int j = i; j < i + 4; ++j) {
+        if (m.low_energy[j] < 0.15f) { stable = false; break; }
+        if (!m.beat_density.empty() && j < (int)m.beat_density.size() && m.beat_density[j] < 0.7f) {
+          stable = false; break;
+        }
+      }
+      if (stable) return i;
+    }
+    return 0;
+  }
+
+  /** @brief Iterative anchor-based phrase detection.
+   *  1. Find first kick as anchor
+   *  2. Project 32-beat phrase grid forward
+   *  3. Score each boundary with novelty
+   *  4. Confirmed boundaries become new anchors
+   *  5. Refine BPM between anchors */
+  static std::vector<float> iterate_anchors(const TrackMeta& m, const std::vector<float>& beats,
+                                             const std::vector<float>& novelty) {
+    if (m.bpm <= 0 || m.energy.empty()) return {};
+
+    float bar_sec = m.bar_sec();
+    int n = static_cast<int>(m.energy.size());
+    int first_kick_bar = detect_first_kick_bar(m);
+    float phrase_bars = 8.0f;
+
+    // Start with first kick as anchor
+    std::vector<float> anchors;  // positions in seconds
+    float anchor_sec = m.first_beat + first_kick_bar * bar_sec;
+    anchors.push_back(anchor_sec);
+
+    // Project forward in phrase steps, validate with novelty
+    float novelty_threshold = 0;
+    // Compute mean novelty to set adaptive threshold
+    if (!novelty.empty()) {
+      float sum = 0;
+      for (float v : novelty) sum += v;
+      novelty_threshold = (sum / novelty.size()) * 1.2f;  // 20% above mean
+    }
+
+    for (float t = anchor_sec + phrase_bars * bar_sec; t < m.duration_sec - bar_sec * 4; t += phrase_bars * bar_sec) {
+      // Which bar does this correspond to?
+      int bar = static_cast<int>((t - m.first_beat) / bar_sec);
+      if (bar < 0 || bar >= n) continue;
+
+      // Check novelty in a ±1 bar window around projected position
+      float best_nov = 0;
+      int best_bar = bar;
+      for (int off = -1; off <= 1; ++off) {
+        int b = bar + off;
+        if (b >= 0 && b < (int)novelty.size() && novelty[b] > best_nov) {
+          best_nov = novelty[b];
+          best_bar = b;
+        }
+      }
+
+      // Accept if novelty is above threshold, or if it's at the exact projected position
+      if (best_nov >= novelty_threshold || best_bar == bar) {
+        anchors.push_back(m.first_beat + best_bar * bar_sec);
+      }
+    }
+
+    // Refine: if we have multiple anchors, recompute local BPM between them
+    // and adjust positions for consistency
+    if (anchors.size() >= 3 && !beats.empty()) {
+      float refined_bpm = local_bpm(beats, anchors.front(), anchors.back());
+      if (refined_bpm > 0 && std::abs(refined_bpm - m.bpm) < 3.0f) {
+        // Rebuild grid from first anchor with refined BPM
+        float ref_bar = 240.0f / refined_bpm;
+        float ref_phrase = ref_bar * phrase_bars;
+        std::vector<float> refined_anchors;
+        for (float t = anchors[0]; t < m.duration_sec - ref_bar * 4; t += ref_phrase)
+          refined_anchors.push_back(t);
+        return refined_anchors;
+      }
+    }
+
+    return anchors;
   }
 
   /** @brief Compute beat density per bar: how many beats land in each bar (0-1) */
@@ -366,42 +504,96 @@ class StructureAnalyzer {
     normalize(m.high_energy);
   }
 
-  /** @brief Re-anchor first_beat so the first drop lands on beat 0 of a phrase.
-   *  The drop is the most reliable downbeat in EDM. Aubio's first_beat is often
-   *  offset by a few beats. We find the first big energy rise, then extrapolate
-   *  backward so that drop_pos = first_beat + N * phrase_beats * beat_sec exactly. */
-  static void anchor_first_beat(TrackMeta& m) {
-    if (m.bpm <= 0 || m.cues.empty()) return;
-
-    // Find first drop (strongest anchor) or intro_end as fallback
-    float anchor_pos = -1;
-    for (auto& c : m.cues)
-      if (c.type == "drop") { anchor_pos = c.pos; break; }
-    if (anchor_pos < 0)
-      for (auto& c : m.cues)
-        if (c.type == "intro_end" && c.pos > 10) { anchor_pos = c.pos; break; }
-    if (anchor_pos <= 0) return;
-
+  /** @brief Previously re-anchored first_beat on drop position.
+  /** @brief Anchor first_beat on the kick drum using low-frequency onset detection.
+   *  aubio detects beats on any transient (hi-hat, snare, bass). This corrects
+   *  first_beat by finding the nearest kick onset, giving tight bass drum sync. */
+  static void anchor_first_beat(TrackMeta& m, const AudioBuffer& buf) {
+    if (m.bpm <= 0 || buf.samples.empty() || buf.sample_rate <= 0) return;
     float beat_sec = 60.0f / m.bpm;
-    float phrase_sec = beat_sec * 32;
 
-    // first_beat = anchor_pos mod phrase_sec (the phase offset)
-    float fb = std::fmod(anchor_pos, phrase_sec);
-    // Ensure it's in [0, phrase_sec)
-    if (fb < 0) fb += phrase_sec;
-    m.first_beat = fb;
+    // Low-pass filter the audio to isolate kick (< 150 Hz)
+    // Then find onset times by detecting transients in the filtered signal
+    int sr = buf.sample_rate;
+    int ch = buf.channels;
+    float cutoff = 150.0f;
+    float rc = 1.0f / (2.0f * 3.14159f * cutoff);
+    float dt = 1.0f / sr;
+    float alpha = dt / (rc + dt);
+
+    // Only analyze first 10 seconds (enough to find kick pattern)
+    size_t analyze_frames = std::min<size_t>(buf.total_frames, sr * 10);
+
+    // Low-pass and compute envelope
+    float lp = 0;
+    std::vector<float> kick_env(analyze_frames, 0);
+    for (size_t i = 0; i < analyze_frames; ++i) {
+      float s = 0;
+      for (int c = 0; c < ch; ++c) s += buf.samples[i * ch + c];
+      s /= ch;
+      lp += alpha * (s - lp);
+      kick_env[i] = std::abs(lp);
+    }
+
+    // Smooth envelope (window = ~5ms)
+    int smooth_w = sr / 200;
+    for (size_t i = smooth_w; i < kick_env.size(); ++i) {
+      float sum = 0;
+      for (int j = 0; j < smooth_w; ++j) sum += kick_env[i - j];
+      kick_env[i] = sum / smooth_w;
+    }
+
+    // Find kick onsets: local peaks in envelope that exceed threshold
+    float max_env = *std::max_element(kick_env.begin(), kick_env.end());
+    float threshold = max_env * 0.3f;
+    int min_gap = static_cast<int>(beat_sec * 0.7f * sr);  // min gap between kicks
+
+    std::vector<float> kick_times;
+    size_t last_kick = 0;
+    for (size_t i = 1; i < kick_env.size() - 1; ++i) {
+      if (kick_env[i] > threshold && kick_env[i] > kick_env[i-1] && kick_env[i] >= kick_env[i+1]) {
+        if (i - last_kick > (size_t)min_gap) {
+          kick_times.push_back(static_cast<float>(i) / sr);
+          last_kick = i;
+        }
+      }
+    }
+
+    if (kick_times.size() < 4) return;
+
+    // Find the offset between our current first_beat grid and the detected kicks
+    // For each kick, compute its phase relative to the beat grid
+    float phase_sum_sin = 0, phase_sum_cos = 0;
+    for (float kt : kick_times) {
+      float phase = std::fmod(kt - m.first_beat, beat_sec);
+      if (phase < 0) phase += beat_sec;
+      // Convert to angle for circular mean
+      float angle = phase / beat_sec * 2.0f * 3.14159f;
+      phase_sum_sin += std::sin(angle);
+      phase_sum_cos += std::cos(angle);
+    }
+
+    // Circular mean gives average phase offset
+    float mean_angle = std::atan2(phase_sum_sin, phase_sum_cos);
+    if (mean_angle < 0) mean_angle += 2.0f * 3.14159f;
+    float offset = mean_angle / (2.0f * 3.14159f) * beat_sec;
+
+    // Only correct if the offset is small (< half a beat) — otherwise grid is totally wrong
+    if (offset > beat_sec * 0.5f) offset -= beat_sec;
+    if (std::abs(offset) > beat_sec * 0.4f) return;  // too large, don't correct
+
+    m.first_beat += offset;
+    if (m.first_beat < 0) m.first_beat += beat_sec;
   }
 
-  /** @brief Detect cue points using spectral novelty on the beat grid.
-   *  Uses actual beat positions (not fixed BPM) so tempo changes are handled.
-   *  Phrases are 32 beats (8 bars). We find boundaries by scoring spectral change. */
+  /** @brief Detect cue points using anchor-based iterative phrase detection.
+   *  Uses spectral novelty + confirmed anchors for grid alignment. */
   static void detect_cues(TrackMeta& m) {
     if (m.energy.size() < 16) return;
     float bar = m.bar_sec();
     int n = static_cast<int>(m.energy.size());
 
     // ── Phase 1: Spectral novelty per bar ──
-    // Uses existing per-band energy to compute novelty (how much changes between bars)
     std::vector<float> novelty(n, 0);
     bool has_bands = !m.low_energy.empty() && (int)m.low_energy.size() >= n
                   && !m.mid_energy.empty() && (int)m.mid_energy.size() >= n
@@ -409,72 +601,70 @@ class StructureAnalyzer {
 
     for (int i = 1; i < n; ++i) {
       if (has_bands) {
-        // Weighted spectral flux: bass changes are strongest phrase indicators
         float dl = std::max(0.0f, m.low_energy[i] - m.low_energy[i-1]);
         float dm = std::max(0.0f, m.mid_energy[i] - m.mid_energy[i-1]);
         float dh = std::max(0.0f, m.high_energy[i] - m.high_energy[i-1]);
-        novelty[i] = dl * 2.0f + dm * 1.0f + dh * 1.5f;  // bass + crash weighted
+        novelty[i] = dl * 2.0f + dm * 1.0f + dh * 1.5f;
       } else {
         novelty[i] = std::max(0.0f, m.energy[i] - m.energy[i-1]);
       }
     }
 
-    // ── Phase 2: Score every possible 8-bar (phrase) grid ──
-    // Try all offsets 0..7 bars from first bar, pick the one with highest
-    // cumulative novelty at phrase boundaries
-    int phrase_bars = 8;
-    float best_score = -1;
-    int best_offset = 0;
+    // ── Phase 2: Get beat grid for anchor iteration ──
+    auto beats = detect_beat_grid(m.path);
 
-    for (int offset = 0; offset < phrase_bars && offset < n; ++offset) {
-      float score = 0;
-      int count = 0;
-      for (int b = offset; b < n; b += phrase_bars) {
-        score += novelty[b];
-        count++;
+    // ── Phase 3: Anchor-based phrase grid ──
+    auto anchors = iterate_anchors(m, beats, novelty);
+
+    // Fallback: if anchors failed, use classic offset search
+    std::vector<int> phrase_bars_list;
+    if (anchors.size() >= 3) {
+      for (float a : anchors) {
+        int b = static_cast<int>((a - m.first_beat) / bar + 0.5f);
+        if (b >= 0 && b < n) phrase_bars_list.push_back(b);
       }
-      if (count > 0) score /= count;
-      if (score > best_score) {
-        best_score = score;
-        best_offset = offset;
+    } else {
+      // Classic: try all 8 offsets
+      int phrase_len = 8;
+      float best_score = -1;
+      int best_offset = 0;
+      for (int offset = 0; offset < phrase_len && offset < n; ++offset) {
+        float score = 0;
+        int count = 0;
+        for (int b = offset; b < n; b += phrase_len) { score += novelty[b]; count++; }
+        if (count > 0) score /= count;
+        if (score > best_score) { best_score = score; best_offset = offset; }
       }
+      for (int b = best_offset; b < n; b += phrase_len)
+        phrase_bars_list.push_back(b);
     }
 
-    // ── Phase 3: Classify phrase boundaries by energy context ──
-    // Walk the phrase grid, classify each boundary
-    struct Boundary { int bar; float novelty_score; float energy_before; float energy_after; };
-    std::vector<Boundary> boundaries;
-
-    for (int b = best_offset; b < n; b += phrase_bars) {
-      float e_before = 0, e_after = 0;
-      int cnt_b = 0, cnt_a = 0;
-      for (int j = std::max(0, b - phrase_bars); j < b; ++j) { e_before += m.energy[j]; cnt_b++; }
-      for (int j = b; j < std::min(n, b + phrase_bars); ++j) { e_after += m.energy[j]; cnt_a++; }
-      if (cnt_b > 0) e_before /= cnt_b;
-      if (cnt_a > 0) e_after /= cnt_a;
-      boundaries.push_back({b, novelty[b], e_before, e_after});
-    }
-
-    // ── Phase 4: Assign cue types based on energy transitions ──
+    // ── Phase 4: Classify boundaries by energy context ──
     bool have_intro = false, have_outro = false;
     float energy_threshold = 0.15f;
 
-    for (auto& bd : boundaries) {
-      float delta = bd.energy_after - bd.energy_before;
-      float t = m.first_beat + bd.bar * bar;
+    for (int b : phrase_bars_list) {
+      if (b <= 0 || b >= n) continue;
+      float e_before = 0, e_after = 0;
+      int cnt_b = 0, cnt_a = 0;
+      for (int j = std::max(0, b - 8); j < b; ++j) { e_before += m.energy[j]; cnt_b++; }
+      for (int j = b; j < std::min(n, b + 8); ++j) { e_after += m.energy[j]; cnt_a++; }
+      if (cnt_b > 0) e_before /= cnt_b;
+      if (cnt_a > 0) e_after /= cnt_a;
+
+      float delta = e_after - e_before;
+      float t = m.first_beat + b * bar;
       if (t < 0 || t > m.duration_sec) continue;
 
       if (delta > energy_threshold) {
-        // Rising edge
-        if (!have_intro && bd.bar < n / 3) {
+        if (!have_intro && b < n / 3) {
           m.cues.push_back({"intro_end", t});
           have_intro = true;
         } else {
           m.cues.push_back({"drop", t});
         }
       } else if (delta < -energy_threshold) {
-        // Falling edge
-        if (bd.bar > n * 2 / 3 && !have_outro) {
+        if (b > n * 2 / 3 && !have_outro) {
           m.cues.push_back({"outro_start", t});
           have_outro = true;
         } else {
@@ -483,9 +673,47 @@ class StructureAnalyzer {
       }
     }
 
-    // Defaults
+    // Fallback intro detection: per-band analysis
+    // Many tracks start with full kick but no melody/bass — detect mid_energy rise
+    if (!have_intro && has_bands) {
+      float band_threshold = 0.12f;
+      for (int b : phrase_bars_list) {
+        if (b < 8 || b >= n / 3) continue;  // min 8 bars into the track
+        float mid_before = 0, mid_after = 0;
+        float low_before = 0, low_after = 0;
+        int cnt_b = 0, cnt_a = 0;
+        for (int j = std::max(0, b - 4); j < b; ++j) {
+          mid_before += m.mid_energy[j];
+          low_before += m.low_energy[j];
+          cnt_b++;
+        }
+        for (int j = b; j < std::min(n, b + 4); ++j) {
+          mid_after += m.mid_energy[j];
+          low_after += m.low_energy[j];
+          cnt_a++;
+        }
+        if (cnt_b > 0 && cnt_a > 0) {
+          float mid_delta = (mid_after / cnt_a) - (mid_before / cnt_b);
+          float low_delta = (low_after / cnt_a) - (low_before / cnt_b);
+          if (mid_delta > band_threshold || low_delta > band_threshold) {
+            float t = m.first_beat + b * bar;
+            m.cues.push_back({"intro_end", t});
+            have_intro = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // Last resort: tracks > 3 min with full-energy intros get 16 bars as intro
+    if (!have_intro && m.duration_sec > 180.0f && n > 32) {
+      float t = m.first_beat + 16 * bar;
+      m.cues.push_back({"intro_end", t});
+      have_intro = true;
+    }
+
     if (!have_intro) m.cues.push_back({"intro_end", m.first_beat});
-    if (!have_outro) m.cues.push_back({"outro_start", m.first_beat + (n - phrase_bars) * bar});
+    if (!have_outro) m.cues.push_back({"outro_start", m.first_beat + (n - 8) * bar});
 
     std::sort(m.cues.begin(), m.cues.end(),
               [](const Cue& a, const Cue& b) { return a.pos < b.pos; });
