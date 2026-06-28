@@ -31,7 +31,10 @@ int main() {
   signal(SIGINT, sig);
 
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) { perror("socket"); return 1; }
+  if (fd < 0) {
+    perror("socket");
+    return 1;
+  }
 
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;

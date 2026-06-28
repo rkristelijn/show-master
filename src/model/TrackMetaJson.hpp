@@ -86,6 +86,13 @@ class TrackMetaJson {
     }
     f << "],\n";
 
+    f << "  \"kick_pattern\": [";
+    for (size_t i = 0; i < m.kick_pattern.size(); ++i) {
+      if (i) f << ", ";
+      f << (int)m.kick_pattern[i];
+    }
+    f << "],\n";
+
     f << std::setprecision(4);
     f << "  \"valence\": " << m.valence << ",\n";
     f << "  \"intensity\": " << m.intensity << ",\n";
@@ -200,6 +207,11 @@ class TrackMetaJson {
     m.low_energy = parse_float_array(get_array(content, "low_energy"));
     m.mid_energy = parse_float_array(get_array(content, "mid_energy"));
     m.high_energy = parse_float_array(get_array(content, "high_energy"));
+
+    // Load kick_pattern as uint8_t array
+    auto kp_floats = parse_float_array(get_array(content, "kick_pattern"));
+    m.kick_pattern.resize(kp_floats.size());
+    for (size_t i = 0; i < kp_floats.size(); ++i) m.kick_pattern[i] = (uint8_t)kp_floats[i];
 
     return true;
   }

@@ -35,7 +35,7 @@ Build a `PhraseView` as an alternative render mode in the TUI alongside the exis
 
 The phrase view shows per deck:
 
-```
+```text
  ▶ Frank Antony - Sunshine Desire  Em  128 BPM
    phr 3/16  ←5 to DROP  ←13 to end
    KICK  X · · · X · · · X · · · X · · ·

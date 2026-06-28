@@ -43,6 +43,9 @@ struct TrackMeta {
   std::vector<float> mid_energy;   // 200-4kHz per bar (melody/vocal/synth)
   std::vector<float> high_energy;  // 4k-16kHz per bar (hihats/cymbals/air)
 
+  // Kick pattern: 1 = kick onset detected, 0 = no kick. Per eighth note from first_beat.
+  std::vector<uint8_t> kick_pattern;
+
   // Mood analysis (computed from spectral features + key mode)
   float valence = 0;    // −1 (dark/melancholic) to +1 (bright/uplifting)
   float intensity = 0;  // −1 (ambient/chill) to +1 (driving/hard)

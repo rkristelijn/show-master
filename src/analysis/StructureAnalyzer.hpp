@@ -67,6 +67,9 @@ class StructureAnalyzer {
     // 5b. Anchor beat grid on kick drum (most reliable downbeat)
     anchor_first_beat(m, buf);
 
+    // 5c. Kick pattern per eighth note (for visualizer)
+    detect_kick_pattern(m, buf);
+
     // 6. Loop suggestions
     detect_loops(m);
 
@@ -94,8 +97,9 @@ class StructureAnalyzer {
     bool need_meta = m.artist.empty() || has_junk(m.title) || has_junk(m.remix) || has_junk(m.artist);
     bool need_mood = (m.valence == 0 && m.intensity == 0 && m.brightness == 0);
     bool need_bands = m.mid_energy.empty();
+    bool need_kick = m.kick_pattern.empty();
 
-    if (had_json && !need_aubio && !need_key && !need_energy && !need_cues && !need_meta && !need_bd && !need_mood && !need_bands) {
+    if (had_json && !need_aubio && !need_key && !need_energy && !need_cues && !need_meta && !need_bd && !need_mood && !need_bands && !need_kick) {
       work_done = "up to date";
       return m;
     }
@@ -129,7 +133,7 @@ class StructureAnalyzer {
         m.beat_density = compute_beat_density(beats, m.bpm, m.first_beat, m.duration_sec);
       did.push_back("bpm");
     }
-    if (need_energy || need_cues || need_key || need_mood || need_bands) {
+    if (need_energy || need_cues || need_key || need_mood || need_bands || need_kick) {
       buf = MiniMp3Decoder::decode(path);
       if (m.duration_sec <= 0) {
         m.duration_sec = buf.duration_sec();
@@ -153,9 +157,13 @@ class StructureAnalyzer {
       m.cues.clear(); m.loops.clear();
       detect_cues(m);
       anchor_first_beat(m, buf);
+      detect_kick_pattern(m, buf);
       detect_loops(m);
       compute_mix_points(m);
       did.push_back("cues");
+    } else if (need_kick) {
+      detect_kick_pattern(m, buf);
+      did.push_back("kick");
     }
     if (need_mood) {
       compute_mood(buf, m);
@@ -584,6 +592,91 @@ class StructureAnalyzer {
 
     m.first_beat += offset;
     if (m.first_beat < 0) m.first_beat += beat_sec;
+  }
+
+  /** @brief Detect kick onsets quantized to eighth notes for the full track.
+   *  Computes low-freq RMS per eighth note, then detects 4-on-the-floor by periodicity. */
+  static void detect_kick_pattern(TrackMeta& m, const AudioBuffer& buf) {
+    if (m.bpm <= 0 || buf.samples.empty() || buf.sample_rate <= 0) return;
+
+    int sr = buf.sample_rate;
+    int ch = buf.channels;
+    float eighth_sec = 60.0f / m.bpm / 2.0f;
+    int eighth_frames = static_cast<int>(eighth_sec * sr);
+    int total_eighths = static_cast<int>((m.duration_sec - m.first_beat) / eighth_sec);
+    if (total_eighths <= 0 || eighth_frames <= 0) return;
+
+    // Bandpass filter 40-150 Hz to isolate kick body (removes sub-bass drone)
+    float hp_cutoff = 40.0f;   // high-pass at 40 Hz
+    float lp_cutoff = 150.0f;  // low-pass at 150 Hz
+    float hp_rc = 1.0f / (2.0f * 3.14159f * hp_cutoff);
+    float lp_rc = 1.0f / (2.0f * 3.14159f * lp_cutoff);
+    float dt = 1.0f / sr;
+    float hp_alpha = hp_rc / (hp_rc + dt);
+    float lp_alpha = dt / (lp_rc + dt);
+
+    size_t n_frames = buf.total_frames;
+    std::vector<float> bp_signal(n_frames);
+    float lp = 0, hp_prev_in = 0, hp_prev_out = 0;
+    for (size_t i = 0; i < n_frames; ++i) {
+      float s = 0;
+      for (int c = 0; c < ch; ++c) s += buf.samples[i * ch + c];
+      s /= ch;
+      // Low-pass
+      lp += lp_alpha * (s - lp);
+      // High-pass on LP output (gives bandpass)
+      hp_prev_out = hp_alpha * (hp_prev_out + lp - hp_prev_in);
+      hp_prev_in = lp;
+      bp_signal[i] = hp_prev_out;
+    }
+
+    // Compute RMS per eighth note
+    std::vector<float> slot_rms(total_eighths, 0);
+    for (int slot = 0; slot < total_eighths; ++slot) {
+      int start = static_cast<int>((m.first_beat + slot * eighth_sec) * sr);
+      if (start < 0) start = 0;
+      int end = std::min(start + eighth_frames, (int)n_frames);
+      float sum_sq = 0;
+      int count = 0;
+      for (int i = start; i < end; ++i) {
+        sum_sq += bp_signal[i] * bp_signal[i];
+        count++;
+      }
+      slot_rms[slot] = count > 0 ? std::sqrt(sum_sq / count) : 0;
+    }
+
+    // Per phrase (32 eighth notes = 4 bars):
+    // Check if quarter-note positions (even slots) have more energy than off-beats (odd)
+    m.kick_pattern.assign(total_eighths, 0);
+    int phrase_slots = 32;
+
+    for (int p = 0; p < (total_eighths + phrase_slots - 1) / phrase_slots; ++p) {
+      int ps = p * phrase_slots;
+      int pe = std::min(ps + phrase_slots, total_eighths);
+
+      float sum_on = 0, sum_off = 0;
+      int count_on = 0, count_off = 0;
+      for (int s = ps; s < pe; ++s) {
+        if ((s - ps) % 2 == 0) { sum_on += slot_rms[s]; count_on++; }
+        else { sum_off += slot_rms[s]; count_off++; }
+      }
+      float mean_on = count_on > 0 ? sum_on / count_on : 0;
+      float mean_off = count_off > 0 ? sum_off / count_off : 0;
+
+      // Kick present if on-beats are at least 1.15x louder than off-beats
+      // AND on-beat energy exceeds a minimum (to reject silence)
+      float max_rms = *std::max_element(slot_rms.begin(), slot_rms.end());
+      bool has_kick = (mean_on > mean_off * 1.15f) && (mean_on > max_rms * 0.03f);
+
+      if (has_kick) {
+        // Mark individual quarter-note slots that exceed the threshold
+        float thresh = (mean_on + mean_off) * 0.5f;
+        for (int s = ps; s < pe; ++s) {
+          if ((s - ps) % 2 == 0 && slot_rms[s] > thresh)
+            m.kick_pattern[s] = 1;
+        }
+      }
+    }
   }
 
   /** @brief Detect cue points using anchor-based iterative phrase detection.
