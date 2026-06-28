@@ -24,6 +24,7 @@
 Top offenders and how to split them:
 
 ### `cmd_play` (100) → target: 5 functions of ~20 each
+
 - Extract `build_mix_plan_json()` — JSON serialization of plan
 - Extract `start_transition()` — load incoming track, phase-lock, set state
 - Extract `update_eq_mix()` — EQ interpolation during MIXING state
@@ -31,26 +32,31 @@ Top offenders and how to split them:
 - Keep `cmd_play()` as orchestrator: init → loop { play | transition } → cleanup
 
 ### `CueEditor::run` (50) → target: 3 functions of ~15 each
+
 - Extract `handle_key_input()` — all key dispatch (arrows, cues, save)
 - Extract `update_playback_state()` — pause/play/seek logic
 - Keep `run()` as: init → loop { read_keys | update | draw } → teardown
 
 ### `CueEditor::draw` (47) → target: already split by row, just extract
+
 - Already has logical sections (row 1-12), extract each as `draw_title()`, `draw_waveform()`, `draw_ruler()` etc.
 - Each is a simple printf with no branching — will drop to <5 each
 
 ### `analyze_incremental` (43) → target: 3 functions of ~15
+
 - Extract `needs_reanalysis()` — returns bitmask of what's missing
 - Extract `run_analysis()` — does the actual computation
 - Keep `analyze_incremental()` as: load JSON → check → analyze → save
 
 ### `compute_mood` (36) → leave for now
+
 - It's a pure computation, splitting it won't reduce cognitive load
 - Could extract `compute_spectral_features()` and `compute_valence_intensity()`
 
 ### `detect_cues` (30) → already reworked, will shrink with Phase 2
 
-### Rules:
+### Rules
+
 - All extractions are `static` helper methods (zero overhead, inlined at -O2)
 - No virtual dispatch, no heap allocation, no performance cost
 - Functions get `[[gnu::always_inline]]` if compiler doesn't inline them

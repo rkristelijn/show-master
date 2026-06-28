@@ -256,7 +256,7 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
 
   RawTerminal term;
   term.enable();
-  std::cout << "Controls: [s]kip  [→/←]phrase  [d]eeper  [h]arder  [m]elodic  [?]status  Ctrl+C=quit\n" << std::endl;
+  std::cout << "Controls: [s]kip  [↑/↓]phrase  [←/→]nudge  [d]eeper  [h]arder  [m]elodic  [?]status  Ctrl+C=quit\n" << std::endl;
 
   size_t step_idx = 0;
   auto& first_track = tracks[plan.steps[0].track_idx];
@@ -297,6 +297,9 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
   int mix_total_phrases = 0;
   bool on_a = true;
   enum { PLAYING, MIXING } state = PLAYING;
+  auto last_nudge = play_start;
+  float nudge_ms = 5.0f;
+  int vis_lines_ = 0;
 
   while (running && engine.is_playing()) {
     auto now = std::chrono::steady_clock::now();
@@ -497,87 +500,143 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
           auto& nt = tracks[plan.steps[step_idx + 1].track_idx];
           std::cout << "   Next: " << nt.artist << " - " << nt.title << std::endl;
         }
-      } else if (key == RawTerminal::KEY_RIGHT) {
-        // Skip forward one phrase (32 beats)
-        auto* active = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
-        if (active) {
-          auto& ct2 = tracks[plan.steps[step_idx].track_idx];
-          float src_phrase = 60.0f / ct2.bpm * 4.0f * 8.0f;
-          float pos = active->position_sec();
-          float next_phrase = ct2.first_beat + std::ceil((pos - ct2.first_beat) / src_phrase) * src_phrase;
-          if (next_phrase <= pos + 0.1f) next_phrase += src_phrase;
-          active->seek_to(next_phrase);
-          std::cout << "⏩ →phrase " << fmt_time(next_phrase) << std::endl;
+      } else if (key == RawTerminal::KEY_LEFT || key == RawTerminal::KEY_RIGHT) {
+        // Nudge incoming track for beat sync correction
+        auto* incoming = on_a ? engine.raw_deck_b() : engine.raw_deck_a();
+        if (incoming && incoming->is_playing()) {
+          auto nudge_now = std::chrono::steady_clock::now();
+          float since_last = std::chrono::duration<float>(nudge_now - last_nudge).count();
+          if (since_last < 0.3f) nudge_ms = std::min(nudge_ms * 2.0f, 40.0f);
+          else nudge_ms = 5.0f;
+          last_nudge = nudge_now;
+
+          float offset = (key == RawTerminal::KEY_RIGHT ? 1.0f : -1.0f) * nudge_ms / 1000.0f;
+          float new_pos = incoming->position_sec() + offset;
+          if (new_pos >= 0) incoming->seek_to(new_pos);
+          printf("\r  \033[33m nudge %+.0fms (step %.0fms)\033[0m   ", offset * 1000.0f, nudge_ms);
+          fflush(stdout);
         }
-      } else if (key == RawTerminal::KEY_LEFT) {
-        // Skip back to start of current/previous phrase
+      } else if (key == RawTerminal::KEY_DOWN) {
+        // Next phrase, keep beat-within-phrase position
         auto* active = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
         if (active) {
           auto& ct2 = tracks[plan.steps[step_idx].track_idx];
           float src_phrase = 60.0f / ct2.bpm * 4.0f * 8.0f;
           float pos = active->position_sec();
-          float cur_phrase_start = ct2.first_beat + std::floor((pos - ct2.first_beat) / src_phrase) * src_phrase;
-          if (pos - cur_phrase_start < 1.0f) cur_phrase_start -= src_phrase;
-          if (cur_phrase_start < ct2.first_beat) cur_phrase_start = ct2.first_beat;
-          active->seek_to(cur_phrase_start);
-          std::cout << "⏪ ←phrase " << fmt_time(cur_phrase_start) << std::endl;
+          float offset_in_phrase = std::fmod(pos - ct2.first_beat, src_phrase);
+          if (offset_in_phrase < 0) offset_in_phrase += src_phrase;
+          float target = pos - offset_in_phrase + src_phrase + offset_in_phrase;
+          active->seek_to(target);
+        }
+      } else if (key == RawTerminal::KEY_UP) {
+        // Previous phrase, keep beat-within-phrase position
+        auto* active = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
+        if (active) {
+          auto& ct2 = tracks[plan.steps[step_idx].track_idx];
+          float src_phrase = 60.0f / ct2.bpm * 4.0f * 8.0f;
+          float pos = active->position_sec();
+          float offset_in_phrase = std::fmod(pos - ct2.first_beat, src_phrase);
+          if (offset_in_phrase < 0) offset_in_phrase += src_phrase;
+          float target = pos - offset_in_phrase - src_phrase + offset_in_phrase;
+          if (target >= ct2.first_beat) active->seek_to(target);
         }
       }
     }
 
     // === INLINE BEAT VISUALIZER ===
     {
-      auto* da = engine.raw_deck_a();
-      auto* db = engine.raw_deck_b();
+      auto* active_deck = on_a ? engine.raw_deck_a() : engine.raw_deck_b();
+      auto* incoming_deck = on_a ? engine.raw_deck_b() : engine.raw_deck_a();
       auto& ct = tracks[plan.steps[step_idx].track_idx];
-      float src_bpm = ct.bpm;
 
-      auto beat_info = [&](show_master::Deck* deck, float bpm, float first_beat, float rate) -> std::string {
-        if (!deck || !deck->is_playing()) return " ·····|·····|·····|·····|·····|·····|·····|····· ";
+      struct PhraseResult { std::vector<std::string> lines; int cur_phr = 0; };
+
+      auto deck_phrases = [&](show_master::Deck* deck, float bpm, float first_beat, float mix_in, float mix_out, const char* prefix) -> PhraseResult {
+        PhraseResult r;
+        if (!deck || !deck->is_playing()) return r;
+
         float pos = deck->position_sec();
         float bs = 60.0f / bpm;
-        float beats_from_first = (pos - first_beat) / bs;
-        int beat = ((int)std::floor(beats_from_first) % 32 + 32) % 32;
-        int bar = beat / 4;
-        int beat_in_bar = beat % 4;
-        float frac = beats_from_first - std::floor(beats_from_first);
-        // Dot size: ⬤ = on downbeat, ● = on beat, ◦ = between beats
-        std::string dot;
-        if (frac < 0.08f || frac > 0.92f)
-          dot = (beat_in_bar == 0) ? "⬤" : "●";
-        else
-          dot = "◦";
-        // Show position in 8 bars: always show where we are
-        std::string vis = " ";
-        for (int b = 0; b < 8; ++b) {
-          for (int i = 0; i < 4; ++i) {
-            if (b == bar && i == beat_in_bar)
-              vis += dot;
-            else
-              vis += "·";
+        float bar_s = bs * 4.0f;
+        float phrase_s = bar_s * 8.0f;
+
+        float start = first_beat;
+        float end = mix_out > 0 ? mix_out : deck->duration_sec();
+        int total_phr = std::max(1, (int)((end - start) / phrase_s));
+        r.cur_phr = std::clamp((int)((pos - start) / phrase_s), 0, total_phr - 1);
+
+        // Beat position in current phrase
+        float beats_from_start = (pos - start) / bs;
+        int beat_in_phrase = ((int)std::floor(beats_from_start) % 32 + 32) % 32;
+        float frac = beats_from_start - std::floor(beats_from_start);
+
+        for (int p = 0; p < total_phr; ++p) {
+          char lbl[16];
+          std::snprintf(lbl, sizeof(lbl), " %s%2d ", prefix, p);
+          std::string line = lbl;
+
+          // 32 beats = 4 bars of 8 beats. Separator | between bars.
+          // Pattern: ........|........|........|........
+          if (p < r.cur_phr) {
+            line += "\033[2m";
+            for (int i = 0; i < 32; ++i) {
+              line += (i > 0 && i % 8 == 0) ? "|" : "·";
+            }
+            line += "\033[0m";
+          } else if (p == r.cur_phr) {
+            for (int i = 0; i < 32; ++i) {
+              bool is_sep = (i > 0 && i % 8 == 0);
+              if (i == beat_in_phrase) {
+                bool on_beat = (frac < 0.08f || frac > 0.92f);
+                line += on_beat ? "\033[1;97m●\033[0m" : "\033[33m◦\033[0m";
+              } else {
+                line += is_sep ? "|" : "·";
+              }
+            }
+          } else {
+            for (int i = 0; i < 32; ++i) {
+              line += (i > 0 && i % 8 == 0) ? "|" : "·";
+            }
           }
-          if (b < 7) vis += "|";
+          r.lines.push_back(line);
         }
-        vis += " ";
-        return vis;
+        return r;
       };
 
-      // Deck A
-      std::string a_vis = beat_info(da, ct.bpm, ct.first_beat, plan.steps[step_idx].playback_rate);
+      auto active_r = deck_phrases(active_deck, ct.bpm, ct.first_beat, ct.mix_in, ct.mix_out, "A");
 
-      // Deck B
-      std::string b_vis = "  -------- --------  ";
+      PhraseResult incoming_r;
       if (state == MIXING && step_idx + 1 < plan.steps.size()) {
         auto& nt = tracks[plan.steps[step_idx + 1].track_idx];
-        auto* b_deck = on_a ? db : da;
-        b_vis = beat_info(b_deck, nt.bpm, nt.first_beat, plan.steps[step_idx + 1].playback_rate);
+        incoming_r = deck_phrases(incoming_deck, nt.bpm, nt.first_beat, nt.mix_in, nt.mix_out, "B");
       }
 
-      // Print single line with carriage return (overwrites)
-      float cf = engine.crossfade();
-      printf("\r  A:%s  B:%s  CF:%.0f%%  %s  ",
-             a_vis.c_str(), b_vis.c_str(), cf * 100.0f,
-             state == MIXING ? "MIX" : "PLAY");
+      // Count total display lines needed
+      int total_lines = (int)active_r.lines.size() + (int)incoming_r.lines.size() + 1;  // +1 for header
+
+      // Move cursor to start of our display area and redraw in-place
+      if (vis_lines_ > 0)
+        printf("\033[%dA", vis_lines_);  // move up to start of our block
+
+      // Header
+      printf("\033[K \033[32m▶\033[0m %s  phr %d/%d  ←%d\n",
+             ct.title.c_str(), active_r.cur_phr + 1, (int)active_r.lines.size(),
+             (int)active_r.lines.size() - active_r.cur_phr - 1);
+
+      for (auto& l : active_r.lines) printf("\033[K%s\n", l.c_str());
+
+      if (!incoming_r.lines.empty()) {
+        auto& nt = tracks[plan.steps[step_idx + 1].track_idx];
+        printf("\033[K \033[33m▶\033[0m %s  phr %d/%d\n",
+               nt.title.c_str(), incoming_r.cur_phr + 1, (int)incoming_r.lines.size());
+        for (auto& l : incoming_r.lines) printf("\033[K%s\n", l.c_str());
+      }
+
+      // Clear any leftover lines from previous render
+      for (int i = total_lines; i < vis_lines_; ++i) printf("\033[K\n");
+      int rendered = std::max(total_lines, vis_lines_);
+      vis_lines_ = total_lines;
+
       fflush(stdout);
     }
 
