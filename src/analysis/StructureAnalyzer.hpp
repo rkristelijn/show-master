@@ -718,25 +718,53 @@ class StructureAnalyzer {
       envelope[t] = psum;
     }
 
-    // ── 6. Map envelope to eighth-note slots (peak within slot window) ──
-    std::vector<float> slot_energy(total_eighths, 0.0f);
-    for (int slot = 0; slot < total_eighths; ++slot) {
-      float t_start = m.first_beat + slot * eighth_sec;
-      float t_end = t_start + eighth_sec;
+    // Onset flux: positive rise of the percussive envelope.
+    std::vector<float> onset(num_frames, 0.0f);
+    for (int t = 1; t < num_frames; ++t)
+      onset[t] = std::max(0.0f, envelope[t] - envelope[t - 1]);
+
+    // ── 6. Detect at BEAT (quarter-note) resolution ──
+    // In 4-on-the-floor the kick is on every beat. A beat window (~234ms at
+    // 128 BPM) captures the kick regardless of small grid-alignment errors and
+    // avoids the on/off-beat ambiguity of eighth-note slots.
+    float beat_sec = 60.0f / m.bpm;
+    int total_beats = static_cast<int>((m.duration_sec - m.first_beat) / beat_sec);
+    if (total_beats <= 0) { m.kick_pattern.assign(total_eighths, 0); return; }
+
+    std::vector<float> beat_onset(total_beats, 0.0f);
+    for (int b = 0; b < total_beats; ++b) {
+      float t_start = m.first_beat + b * beat_sec;
+      float t_end = t_start + beat_sec;
       int f_start = std::max(0, static_cast<int>(t_start * sr / hop));
       int f_end = std::min(num_frames - 1, static_cast<int>(t_end * sr / hop));
       float peak = 0;
-      for (int f = f_start; f <= f_end; ++f) peak = std::max(peak, envelope[f]);
-      slot_energy[slot] = peak;
+      for (int f = f_start; f <= f_end; ++f) peak = std::max(peak, onset[f]);
+      beat_onset[b] = peak;
     }
 
-    // ── 7. Otsu threshold on per-slot percussive-low energy ──
-    float threshold = otsu_threshold(slot_energy);
+    // ── 7. Otsu threshold on per-beat onset ──
+    float threshold = otsu_threshold(beat_onset);
 
-    // ── 8. Populate kick pattern ──
+    // Beat-level kick decision
+    std::vector<uint8_t> beat_kick(total_beats, 0);
+    for (int b = 0; b < total_beats; ++b)
+      beat_kick[b] = (beat_onset[b] > threshold) ? 1 : 0;
+
+    // Morphological closing: fill single-beat gaps (kick doesn't drop for 1 beat
+    // mid-section). If both neighbours kick but this beat doesn't, fill it.
+    std::vector<uint8_t> closed = beat_kick;
+    for (int b = 1; b < total_beats - 1; ++b)
+      if (!beat_kick[b] && beat_kick[b - 1] && beat_kick[b + 1]) closed[b] = 1;
+    beat_kick = closed;
+
+    // ── 8. Populate kick pattern: expand each kicking beat to its 2 eighth slots ──
     m.kick_pattern.assign(total_eighths, 0);
-    for (int slot = 0; slot < total_eighths; ++slot)
-      if (slot_energy[slot] > threshold) m.kick_pattern[slot] = 1;
+    for (int b = 0; b < total_beats; ++b) {
+      if (!beat_kick[b]) continue;
+      int e0 = b * 2;
+      if (e0 < total_eighths) m.kick_pattern[e0] = 1;
+      if (e0 + 1 < total_eighths) m.kick_pattern[e0 + 1] = 1;
+    }
   }
 
   /** @brief Otsu's method: find threshold maximizing between-class variance. */
