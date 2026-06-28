@@ -46,6 +46,9 @@ class StructureAnalyzer {
     m.bpm = detect_bpm(path);
     auto beats = detect_beat_grid(path);
     if (m.bpm <= 0) m.bpm = 128.0f;
+    // Snap BPM to nearest integer if within 0.1 (DAW-produced tracks are exact)
+    float rounded = std::round(m.bpm);
+    if (std::abs(m.bpm - rounded) < 0.1f) m.bpm = rounded;
     m.first_beat = find_first_beat(beats, m.bpm);
     if (m.first_beat < 0) m.first_beat = 0;
 
@@ -127,6 +130,8 @@ class StructureAnalyzer {
       m.bpm = detect_bpm(path);
       auto beats = detect_beat_grid(path);
       if (m.bpm <= 0) m.bpm = 128.0f;
+      float rounded = std::round(m.bpm);
+      if (std::abs(m.bpm - rounded) < 0.1f) m.bpm = rounded;
       m.first_beat = find_first_beat(beats, m.bpm);
       if (m.first_beat < 0) m.first_beat = 0;
       if (need_bd && m.duration_sec > 0)
@@ -594,8 +599,12 @@ class StructureAnalyzer {
     if (m.first_beat < 0) m.first_beat += beat_sec;
   }
 
-  /** @brief Detect kick onsets quantized to eighth notes for the full track.
-   *  Computes low-freq RMS per eighth note, then detects 4-on-the-floor by periodicity. */
+  /** @brief Detect kick onsets via template-matching cross-correlation.
+   *  1. Bandpass 40-150Hz to isolate kick body
+   *  2. Find strongest transient in first 30s → extract 50ms template
+   *  3. Cross-correlate template at every eighth-note position (±15ms search)
+   *  4. Combined score = correlation × normalized energy
+   *  5. Otsu's method for automatic threshold selection */
   static void detect_kick_pattern(TrackMeta& m, const AudioBuffer& buf) {
     if (m.bpm <= 0 || buf.samples.empty() || buf.sample_rate <= 0) return;
 
@@ -606,77 +615,156 @@ class StructureAnalyzer {
     int total_eighths = static_cast<int>((m.duration_sec - m.first_beat) / eighth_sec);
     if (total_eighths <= 0 || eighth_frames <= 0) return;
 
-    // Bandpass filter 40-150 Hz to isolate kick body (removes sub-bass drone)
-    float hp_cutoff = 40.0f;   // high-pass at 40 Hz
-    float lp_cutoff = 150.0f;  // low-pass at 150 Hz
+    size_t n_frames = buf.total_frames;
+
+    // Bandpass 40-150Hz to isolate kick body
+    float hp_cutoff = 40.0f;
+    float lp_cutoff = 150.0f;
     float hp_rc = 1.0f / (2.0f * 3.14159f * hp_cutoff);
     float lp_rc = 1.0f / (2.0f * 3.14159f * lp_cutoff);
     float dt = 1.0f / sr;
     float hp_alpha = hp_rc / (hp_rc + dt);
     float lp_alpha = dt / (lp_rc + dt);
 
-    size_t n_frames = buf.total_frames;
     std::vector<float> bp_signal(n_frames);
     float lp = 0, hp_prev_in = 0, hp_prev_out = 0;
     for (size_t i = 0; i < n_frames; ++i) {
       float s = 0;
       for (int c = 0; c < ch; ++c) s += buf.samples[i * ch + c];
       s /= ch;
-      // Low-pass
       lp += lp_alpha * (s - lp);
-      // High-pass on LP output (gives bandpass)
       hp_prev_out = hp_alpha * (hp_prev_out + lp - hp_prev_in);
       hp_prev_in = lp;
       bp_signal[i] = hp_prev_out;
     }
 
-    // Compute RMS per eighth note
-    std::vector<float> slot_rms(total_eighths, 0);
+    // Compute peak attack RMS (20ms) for each eighth-note slot with ±15ms search
+    int attack_frames = sr * 20 / 1000;
+    int search_radius = sr * 15 / 1000;
+    int search_step = std::max(1, sr / 1000);
+
+    std::vector<float> slot_energy(total_eighths, 0);
     for (int slot = 0; slot < total_eighths; ++slot) {
-      int start = static_cast<int>((m.first_beat + slot * eighth_sec) * sr);
-      if (start < 0) start = 0;
-      int end = std::min(start + eighth_frames, (int)n_frames);
-      float sum_sq = 0;
-      int count = 0;
-      for (int i = start; i < end; ++i) {
-        sum_sq += bp_signal[i] * bp_signal[i];
-        count++;
+      int center = static_cast<int>((m.first_beat + slot * eighth_sec) * sr);
+      float best_rms = 0;
+      for (int off = -search_radius; off <= search_radius; off += search_step) {
+        int pos = center + off;
+        if (pos < 0 || pos + attack_frames > (int)n_frames) continue;
+        float sum_sq = 0;
+        for (int i = 0; i < attack_frames; ++i)
+          sum_sq += bp_signal[pos + i] * bp_signal[pos + i];
+        best_rms = std::max(best_rms, std::sqrt(sum_sq / attack_frames));
       }
-      slot_rms[slot] = count > 0 ? std::sqrt(sum_sq / count) : 0;
+      slot_energy[slot] = best_rms;
     }
 
-    // Per phrase (32 eighth notes = 4 bars):
-    // Check if quarter-note positions (even slots) have more energy than off-beats (odd)
-    m.kick_pattern.assign(total_eighths, 0);
-    int phrase_slots = 32;
+    // Find strongest slot in first 30s as template source
+    int search_slots = std::min(total_eighths, static_cast<int>(30.0f / eighth_sec));
+    int best_slot = 0;
+    float best_e = 0;
+    for (int s = 0; s < search_slots; ++s) {
+      if (slot_energy[s] > best_e) { best_e = slot_energy[s]; best_slot = s; }
+    }
 
-    for (int p = 0; p < (total_eighths + phrase_slots - 1) / phrase_slots; ++p) {
-      int ps = p * phrase_slots;
-      int pe = std::min(ps + phrase_slots, total_eighths);
+    // Fallback if no clear kick found
+    if (best_e < 1e-6f) {
+      m.kick_pattern.assign(total_eighths, 0);
+      return;
+    }
 
-      float sum_on = 0, sum_off = 0;
-      int count_on = 0, count_off = 0;
-      for (int s = ps; s < pe; ++s) {
-        if ((s - ps) % 2 == 0) { sum_on += slot_rms[s]; count_on++; }
-        else { sum_off += slot_rms[s]; count_off++; }
-      }
-      float mean_on = count_on > 0 ? sum_on / count_on : 0;
-      float mean_off = count_off > 0 ? sum_off / count_off : 0;
+    // Extract 50ms template from bandpass signal at best slot position
+    int template_len = static_cast<int>(0.050f * sr);
+    int tmpl_pos = static_cast<int>((m.first_beat + best_slot * eighth_sec) * sr);
+    if (tmpl_pos + template_len > (int)n_frames) {
+      m.kick_pattern.assign(total_eighths, 0);
+      return;
+    }
 
-      // Kick present if on-beats are at least 1.15x louder than off-beats
-      // AND on-beat energy exceeds a minimum (to reject silence)
-      float max_rms = *std::max_element(slot_rms.begin(), slot_rms.end());
-      bool has_kick = (mean_on > mean_off * 1.15f) && (mean_on > max_rms * 0.03f);
+    std::vector<float> tmpl(template_len);
+    float tmpl_energy = 0;
+    for (int i = 0; i < template_len; ++i) {
+      tmpl[i] = bp_signal[tmpl_pos + i];
+      tmpl_energy += tmpl[i] * tmpl[i];
+    }
 
-      if (has_kick) {
-        // Mark individual quarter-note slots that exceed the threshold
-        float thresh = (mean_on + mean_off) * 0.5f;
-        for (int s = ps; s < pe; ++s) {
-          if ((s - ps) % 2 == 0 && slot_rms[s] > thresh)
-            m.kick_pattern[s] = 1;
+    if (tmpl_energy < 1e-12f) {
+      m.kick_pattern.assign(total_eighths, 0);
+      return;
+    }
+
+    // Cross-correlate template at every eighth-note position (±15ms search)
+    std::vector<float> correlations(total_eighths, 0);
+    int corr_step = std::max(1, sr / 2000);
+    for (int slot = 0; slot < total_eighths; ++slot) {
+      int center = static_cast<int>((m.first_beat + slot * eighth_sec) * sr);
+      float best_corr = 0;
+      for (int off = -search_radius; off <= search_radius; off += corr_step) {
+        int pos = center + off;
+        if (pos < 0 || pos + template_len > (int)n_frames) continue;
+        float dot = 0, sig_e = 0;
+        for (int i = 0; i < template_len; ++i) {
+          dot += bp_signal[pos + i] * tmpl[i];
+          sig_e += bp_signal[pos + i] * bp_signal[pos + i];
         }
+        float denom = std::sqrt(tmpl_energy * sig_e);
+        float c = (denom > 1e-12f) ? (dot / denom) : 0;
+        best_corr = std::max(best_corr, c);
       }
+      correlations[slot] = best_corr;
     }
+
+    // Combined score: correlation × normalized energy
+    float max_energy = *std::max_element(slot_energy.begin(), slot_energy.end());
+    std::vector<float> scores(total_eighths, 0);
+    for (int s = 0; s < total_eighths; ++s)
+      scores[s] = correlations[s] * (slot_energy[s] / max_energy);
+
+    // Otsu's method for threshold
+    float threshold = otsu_threshold(scores);
+
+    // Mark slots above threshold
+    m.kick_pattern.assign(total_eighths, 0);
+    for (int slot = 0; slot < total_eighths; ++slot) {
+      if (scores[slot] > threshold)
+        m.kick_pattern[slot] = 1;
+    }
+  }
+
+  /** @brief Otsu's method: find threshold maximizing between-class variance. */
+  static float otsu_threshold(const std::vector<float>& values) {
+    if (values.size() < 2) return 0.5f;
+    float mn = *std::min_element(values.begin(), values.end());
+    float mx = *std::max_element(values.begin(), values.end());
+    if (mx - mn < 1e-6f) return mx;
+
+    constexpr int nbins = 256;
+    std::vector<int> hist(nbins, 0);
+    for (float v : values) {
+      int bin = std::min(nbins - 1, static_cast<int>((v - mn) / (mx - mn) * nbins));
+      hist[bin]++;
+    }
+
+    int total = static_cast<int>(values.size());
+    float sum_all = 0;
+    for (int i = 0; i < nbins; ++i) sum_all += i * hist[i];
+
+    float best_var = 0;
+    int best_t = 0;
+    float sum_bg = 0;
+    int w_bg = 0;
+    for (int t = 0; t < nbins - 1; ++t) {
+      w_bg += hist[t];
+      if (w_bg == 0) continue;
+      int w_fg = total - w_bg;
+      if (w_fg == 0) break;
+      sum_bg += t * hist[t];
+      float mean_bg = sum_bg / w_bg;
+      float mean_fg = (sum_all - sum_bg) / w_fg;
+      float var = static_cast<float>(w_bg) * w_fg * (mean_bg - mean_fg) * (mean_bg - mean_fg);
+      if (var > best_var) { best_var = var; best_t = t; }
+    }
+
+    return mn + (best_t + 0.5f) * (mx - mn) / nbins;
   }
 
   /** @brief Detect cue points using anchor-based iterative phrase detection.

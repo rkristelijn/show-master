@@ -559,9 +559,8 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
         int cur_phr = 0;
       };
 
-      auto deck_phrases = [&](show_master::Deck* deck, float bpm, float first_beat, float mix_in, float mix_out,
-                              const char* prefix, const std::vector<uint8_t>& kick_pattern,
-                              const std::vector<show_master::Cue>& cues) -> PhraseResult {
+      auto deck_phrases = [&](show_master::Deck* deck, float bpm, float first_beat, float mix_in, float mix_out, const char* prefix,
+                              const std::vector<uint8_t>& kick_pattern, const std::vector<show_master::Cue>& cues) -> PhraseResult {
         PhraseResult r;
         if (!deck || !deck->is_playing()) return r;
 
@@ -600,37 +599,30 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
 
           int bar_offset = p * 8;
 
-          // kick_pattern is per eighth note from first_beat
-          // Our display: 32 positions per phrase = 32 eighth notes
+          // Check if this phrase has any kick
           int eighth_offset = p * 32;
+          bool phrase_kick = false;
+          for (int i = 0; i < 32 && eighth_offset + i < (int)kick_pattern.size(); ++i)
+            if (kick_pattern[eighth_offset + i]) { phrase_kick = true; break; }
+          float phrase_time = first_beat + p * 8 * bar_s;
+          char sec = section_at(phrase_time);
 
-          // 32 eighth notes = 4 bars of 8. Separator | between bars.
           if (p < r.cur_phr) {
             line += "\033[2m";
             for (int i = 0; i < 32; ++i) {
               if (i > 0 && i % 8 == 0) line += "|";
-              int ki = eighth_offset + i;
-              bool kick = (ki >= 0 && ki < (int)kick_pattern.size() && kick_pattern[ki]);
-              float bar_time = first_beat + (p * 8 + i / 8) * bar_s;
-              char sec = section_at(bar_time);
-              if (kick && sec == 'D') line += "D";
-              else if (kick) line += "•";
-              else line += "·";
+              line += (phrase_kick && sec == 'D') ? "D" : phrase_kick ? "•" : "·";
             }
             line += "\033[0m";
           } else if (p == r.cur_phr) {
             for (int i = 0; i < 32; ++i) {
               if (i > 0 && i % 8 == 0) line += "|";
-              int ki = eighth_offset + i;
-              bool kick = (ki >= 0 && ki < (int)kick_pattern.size() && kick_pattern[ki]);
-              float bar_time = first_beat + (p * 8 + i / 8) * bar_s;
-              char sec = section_at(bar_time);
               if (i == beat_in_phrase) {
                 bool on_beat = (frac < 0.08f || frac > 0.92f);
                 line += on_beat ? "\033[1;97m●\033[0m" : "\033[33m◦\033[0m";
-              } else if (kick && sec == 'D') {
+              } else if (phrase_kick && sec == 'D') {
                 line += "\033[1;31mD\033[0m";
-              } else if (kick) {
+              } else if (phrase_kick) {
                 line += "•";
               } else {
                 line += "·";
@@ -639,13 +631,7 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
           } else {
             for (int i = 0; i < 32; ++i) {
               if (i > 0 && i % 8 == 0) line += "|";
-              int ki = eighth_offset + i;
-              bool kick = (ki >= 0 && ki < (int)kick_pattern.size() && kick_pattern[ki]);
-              float bar_time = first_beat + (p * 8 + i / 8) * bar_s;
-              char sec = section_at(bar_time);
-              if (kick && sec == 'D') line += "D";
-              else if (kick) line += "•";
-              else line += "·";
+              line += (phrase_kick && sec == 'D') ? "D" : phrase_kick ? "•" : "·";
             }
           }
           r.lines.push_back(line);
@@ -662,7 +648,7 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
       }
 
       // Count total display lines needed
-      int total_lines = 1 + (int)active_r.lines.size();  // header + phrases
+      int total_lines = 1 + (int)active_r.lines.size();                                // header + phrases
       if (!incoming_r.lines.empty()) total_lines += 1 + (int)incoming_r.lines.size();  // header + phrases
 
       // Absolute positioning: always start from top

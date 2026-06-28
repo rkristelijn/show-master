@@ -13,6 +13,7 @@ This ADR explores what's known, what's feasible, and what approach fits Show-Mas
 ## The Intuition (Phase Cancellation)
 
 The principle is simple:
+
 1. Find one clean instance of the kick in the track
 2. Copy its waveform, invert the phase (multiply by -1)
 3. Add it back at every position where a kick occurs
@@ -49,6 +50,7 @@ This is **spectral subtraction** / **phase cancellation** — the same principle
 | **Band-Split RNN** | vocals, drums, bass, other | Research | PyTorch | Competitive with Demucs |
 
 **How these work:**
+
 - Trained on thousands of songs where individual stems are available (MUSDB18 dataset)
 - Learn spectral masks: "which time-frequency bins belong to which instrument"
 - Demucs v4 uses a hybrid approach: processes both the waveform AND spectrogram simultaneously, with a Transformer for context
@@ -65,11 +67,13 @@ Your intuition of iterative template subtraction is essentially **Iterative Subt
 6. Repeat for melodic content
 
 **Why this partially works for electronic music:**
+
 - Electronic music uses sampled drums — the kick IS the same waveform repeated
 - Bass is usually monophonic (one note at a time)
 - The 12-TET system gives you exact harmonic ratios to search for
 
 **Why it's harder for non-electronic music:**
+
 - Live drums vary per hit
 - Chords = multiple simultaneous notes with overlapping harmonics
 - Room acoustics change the waveform over time
@@ -89,17 +93,20 @@ Your intuition of iterative template subtraction is essentially **Iterative Subt
 A phased approach:
 
 ### Phase 1: HPSS (immediate, no ML)
+
 - Separate percussive (drums) from harmonic (everything else) using median filtering on spectrograms
 - This gives clean drum isolation for kick detection
 - Pure C++, fast, no external dependencies
 - Improves our kick_pattern accuracy dramatically
 
 ### Phase 2: Template matching on the percussion stem
+
 - After HPSS isolates drums, find the kick template in the now-clean drum signal
 - Cross-correlate to get sample-accurate kick positions
 - This is your iterative subtraction idea but on an already-separated signal
 
 ### Phase 3: Demucs ONNX (optional, offline pre-processing)
+
 - Full 4-stem separation during `scan` phase
 - Store per-stem energy curves in JSON (not the audio itself)
 - Enables: bass presence per beat, vocal detection, melodic content mapping
@@ -116,10 +123,10 @@ A phased approach:
 
 ## References
 
-- Demucs v4: https://github.com/facebookresearch/demucs (code MIT, weights CC-BY-NC 4.0)
-- Demucs ONNX C++: https://github.com/sevagh/demucs.onnx
-- HTDemucs ONNX models: https://huggingface.co/StemSplitio/htdemucs-onnx
-- Open-Unmix: https://sigsep.github.io/open-unmix/ (fully MIT)
-- HPSS: https://github.com/tachi-hi/HPSS (median filtering, simple C++ implementation)
+- Demucs v4: <https://github.com/facebookresearch/demucs> (code MIT, weights CC-BY-NC 4.0)
+- Demucs ONNX C++: <https://github.com/sevagh/demucs.onnx>
+- HTDemucs ONNX models: <https://huggingface.co/StemSplitio/htdemucs-onnx>
+- Open-Unmix: <https://sigsep.github.io/open-unmix/> (fully MIT)
+- HPSS: <https://github.com/tachi-hi/HPSS> (median filtering, simple C++ implementation)
 - NMF for source separation: Springer 2014, "Percussive/harmonic sound separation by NMF"
-- Phase-aware HPSS: https://arxiv.org/abs/1903.05600
+- Phase-aware HPSS: <https://arxiv.org/abs/1903.05600>
