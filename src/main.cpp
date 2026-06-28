@@ -599,19 +599,28 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
 
           int bar_offset = p * 8;
 
-          // Check if this phrase has any kick
+          // Per-position kick rendering. A kick fills its slot + the next
+          // (kick body + tail), so continuous 4-on-floor looks solid but
+          // a real stop shows as a gap — preserving info for the DJ.
           int eighth_offset = p * 32;
-          bool phrase_kick = false;
-          for (int i = 0; i < 32 && eighth_offset + i < (int)kick_pattern.size(); ++i)
-            if (kick_pattern[eighth_offset + i]) { phrase_kick = true; break; }
+          auto kick_at = [&](int i) -> bool {
+            int ki = eighth_offset + i;
+            if (ki < 0 || ki >= (int)kick_pattern.size()) return false;
+            if (kick_pattern[ki]) return true;
+            // fill the gap right after a kick (the decay)
+            if (ki > 0 && kick_pattern[ki - 1]) return true;
+            return false;
+          };
           float phrase_time = first_beat + p * 8 * bar_s;
           char sec = section_at(phrase_time);
+          float prev_time = first_beat + (p - 1) * 8 * bar_s;
+          bool drop_start = (sec == 'D') && (p == 0 || section_at(prev_time) != 'D');
 
           if (p < r.cur_phr) {
             line += "\033[2m";
             for (int i = 0; i < 32; ++i) {
               if (i > 0 && i % 8 == 0) line += "|";
-              line += (phrase_kick && sec == 'D') ? "D" : phrase_kick ? "•" : "·";
+              line += (i == 0 && drop_start) ? "D" : (kick_at(i) ? "•" : "·");
             }
             line += "\033[0m";
           } else if (p == r.cur_phr) {
@@ -620,18 +629,16 @@ static int cmd_play(const std::string& dir, float target_bpm, bool demo = false,
               if (i == beat_in_phrase) {
                 bool on_beat = (frac < 0.08f || frac > 0.92f);
                 line += on_beat ? "\033[1;97m●\033[0m" : "\033[33m◦\033[0m";
-              } else if (phrase_kick && sec == 'D') {
+              } else if (i == 0 && drop_start) {
                 line += "\033[1;31mD\033[0m";
-              } else if (phrase_kick) {
-                line += "•";
               } else {
-                line += "·";
+                line += kick_at(i) ? "•" : "·";
               }
             }
           } else {
             for (int i = 0; i < 32; ++i) {
               if (i > 0 && i % 8 == 0) line += "|";
-              line += (phrase_kick && sec == 'D') ? "D" : phrase_kick ? "•" : "·";
+              line += (i == 0 && drop_start) ? "D" : (kick_at(i) ? "•" : "·");
             }
           }
           r.lines.push_back(line);

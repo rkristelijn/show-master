@@ -599,135 +599,144 @@ class StructureAnalyzer {
     if (m.first_beat < 0) m.first_beat += beat_sec;
   }
 
-  /** @brief Detect kick onsets via template-matching cross-correlation.
-   *  1. Bandpass 40-150Hz to isolate kick body
-   *  2. Find strongest transient in first 30s → extract 50ms template
-   *  3. Cross-correlate template at every eighth-note position (±15ms search)
-   *  4. Combined score = correlation × normalized energy
-   *  5. Otsu's method for automatic threshold selection */
+  /** @brief Median of a window (sorts in place, returns middle element). */
+  static float window_median(std::vector<float>& window) {
+    if (window.empty()) return 0.0f;
+    std::sort(window.begin(), window.end());
+    return window[window.size() / 2];
+  }
+
+  /** @brief Detect kick onsets via HPSS (Harmonic/Percussive Source Separation).
+   *
+   *  In a raw mix the bassline shares the kick's 40-150Hz band, so plain
+   *  bandpass energy can't tell "kick + bass" from "bass only". HPSS separates
+   *  steady tonal content (harmonic = horizontal lines in the spectrogram, i.e.
+   *  the bassline) from broadband transients (percussive = vertical lines, i.e.
+   *  the kick), so we measure ONLY the kick transient energy.
+   *
+   *  1. Mono mixdown.
+   *  2. STFT (fft_size=2048, hop=512, Hann window). Only low bins (~0-600Hz)
+   *     are stored to keep median filtering cheap.
+   *  3. Harmonic estimate = horizontal (time) median per bin, window 17 frames.
+   *     Percussive estimate = vertical (frequency) median per frame, window 17 bins.
+   *  4. Wiener-style soft mask P^2/(P^2+H^2) applied to original magnitude.
+   *  5. Per frame, sum masked (percussive) magnitude in the 20-150Hz kick range
+   *     → a percussive-low energy envelope over time.
+   *  6. Map envelope to eighth-note slots (peak within each slot window).
+   *  7. Otsu's method picks the kick/no-kick threshold automatically.
+   *  8. Populate m.kick_pattern (1/0 per eighth note). */
   static void detect_kick_pattern(TrackMeta& m, const AudioBuffer& buf) {
     if (m.bpm <= 0 || buf.samples.empty() || buf.sample_rate <= 0) return;
 
     int sr = buf.sample_rate;
-    int ch = buf.channels;
+    int ch = std::max(1, buf.channels);
     float eighth_sec = 60.0f / m.bpm / 2.0f;
-    int eighth_frames = static_cast<int>(eighth_sec * sr);
     int total_eighths = static_cast<int>((m.duration_sec - m.first_beat) / eighth_sec);
-    if (total_eighths <= 0 || eighth_frames <= 0) return;
+    if (total_eighths <= 0 || eighth_sec <= 0) return;
 
     size_t n_frames = buf.total_frames;
 
-    // Bandpass 40-150Hz to isolate kick body
-    float hp_cutoff = 40.0f;
-    float lp_cutoff = 150.0f;
-    float hp_rc = 1.0f / (2.0f * 3.14159f * hp_cutoff);
-    float lp_rc = 1.0f / (2.0f * 3.14159f * lp_cutoff);
-    float dt = 1.0f / sr;
-    float hp_alpha = hp_rc / (hp_rc + dt);
-    float lp_alpha = dt / (lp_rc + dt);
-
-    std::vector<float> bp_signal(n_frames);
-    float lp = 0, hp_prev_in = 0, hp_prev_out = 0;
+    // ── 1. Mono mixdown ──
+    std::vector<float> mono(n_frames);
     for (size_t i = 0; i < n_frames; ++i) {
       float s = 0;
       for (int c = 0; c < ch; ++c) s += buf.samples[i * ch + c];
-      s /= ch;
-      lp += lp_alpha * (s - lp);
-      hp_prev_out = hp_alpha * (hp_prev_out + lp - hp_prev_in);
-      hp_prev_in = lp;
-      bp_signal[i] = hp_prev_out;
+      mono[i] = s / ch;
     }
 
-    // Compute peak attack RMS (20ms) for each eighth-note slot with ±15ms search
-    int attack_frames = sr * 20 / 1000;
-    int search_radius = sr * 15 / 1000;
-    int search_step = std::max(1, sr / 1000);
+    // ── 2. STFT (only low bins stored) ──
+    const int fft_size = 2048;
+    const int hop = 512;
+    if ((int)n_frames < fft_size) { m.kick_pattern.assign(total_eighths, 0); return; }
 
-    std::vector<float> slot_energy(total_eighths, 0);
-    for (int slot = 0; slot < total_eighths; ++slot) {
-      int center = static_cast<int>((m.first_beat + slot * eighth_sec) * sr);
-      float best_rms = 0;
-      for (int off = -search_radius; off <= search_radius; off += search_step) {
-        int pos = center + off;
-        if (pos < 0 || pos + attack_frames > (int)n_frames) continue;
-        float sum_sq = 0;
-        for (int i = 0; i < attack_frames; ++i)
-          sum_sq += bp_signal[pos + i] * bp_signal[pos + i];
-        best_rms = std::max(best_rms, std::sqrt(sum_sq / attack_frames));
+    int num_frames = static_cast<int>((n_frames - fft_size) / hop) + 1;
+    if (num_frames < 4) { m.kick_pattern.assign(total_eighths, 0); return; }
+
+    float bin_hz = static_cast<float>(sr) / fft_size;
+    // Store bins up to ~600Hz: gives the vertical median enough frequency
+    // context while keeping the spectrogram tiny.
+    int store_bins = std::min(fft_size / 2, static_cast<int>(600.0f / bin_hz) + 1);
+    int lo_bin = std::max(1, static_cast<int>(20.0f / bin_hz));
+    int hi_bin = std::min(store_bins - 1, static_cast<int>(150.0f / bin_hz) + 1);
+    if (hi_bin < lo_bin) { m.kick_pattern.assign(total_eighths, 0); return; }
+
+    // Hann window
+    std::vector<float> hann(fft_size);
+    for (int i = 0; i < fft_size; ++i)
+      hann[i] = 0.5f * (1.0f - std::cos(2.0f * 3.14159265f * i / (fft_size - 1)));
+
+    // spectrogram[frame][bin] = magnitude
+    std::vector<std::vector<float>> spec(num_frames, std::vector<float>(store_bins, 0.0f));
+    std::vector<float> re(fft_size), im(fft_size);
+    for (int t = 0; t < num_frames; ++t) {
+      size_t base = static_cast<size_t>(t) * hop;
+      for (int i = 0; i < fft_size; ++i) {
+        re[i] = mono[base + i] * hann[i];
+        im[i] = 0.0f;
       }
-      slot_energy[slot] = best_rms;
+      fft(re, im);
+      for (int b = 0; b < store_bins; ++b)
+        spec[t][b] = std::sqrt(re[b] * re[b] + im[b] * im[b]);
     }
 
-    // Find strongest slot in first 30s as template source
-    int search_slots = std::min(total_eighths, static_cast<int>(30.0f / eighth_sec));
-    int best_slot = 0;
-    float best_e = 0;
-    for (int s = 0; s < search_slots; ++s) {
-      if (slot_energy[s] > best_e) { best_e = slot_energy[s]; best_slot = s; }
-    }
+    // ── 3+4+5. HPSS median filtering, soft mask, percussive-low envelope ──
+    const int h_win = 17;        // horizontal (time) median window  → harmonic
+    const int p_win = 17;        // vertical (frequency) median window → percussive
+    const int h_half = h_win / 2;
+    const int p_half = p_win / 2;
 
-    // Fallback if no clear kick found
-    if (best_e < 1e-6f) {
-      m.kick_pattern.assign(total_eighths, 0);
-      return;
-    }
+    std::vector<float> envelope(num_frames, 0.0f);
+    std::vector<float> wbuf;
+    wbuf.reserve(std::max(h_win, p_win));
 
-    // Extract 50ms template from bandpass signal at best slot position
-    int template_len = static_cast<int>(0.050f * sr);
-    int tmpl_pos = static_cast<int>((m.first_beat + best_slot * eighth_sec) * sr);
-    if (tmpl_pos + template_len > (int)n_frames) {
-      m.kick_pattern.assign(total_eighths, 0);
-      return;
-    }
-
-    std::vector<float> tmpl(template_len);
-    float tmpl_energy = 0;
-    for (int i = 0; i < template_len; ++i) {
-      tmpl[i] = bp_signal[tmpl_pos + i];
-      tmpl_energy += tmpl[i] * tmpl[i];
-    }
-
-    if (tmpl_energy < 1e-12f) {
-      m.kick_pattern.assign(total_eighths, 0);
-      return;
-    }
-
-    // Cross-correlate template at every eighth-note position (±15ms search)
-    std::vector<float> correlations(total_eighths, 0);
-    int corr_step = std::max(1, sr / 2000);
-    for (int slot = 0; slot < total_eighths; ++slot) {
-      int center = static_cast<int>((m.first_beat + slot * eighth_sec) * sr);
-      float best_corr = 0;
-      for (int off = -search_radius; off <= search_radius; off += corr_step) {
-        int pos = center + off;
-        if (pos < 0 || pos + template_len > (int)n_frames) continue;
-        float dot = 0, sig_e = 0;
-        for (int i = 0; i < template_len; ++i) {
-          dot += bp_signal[pos + i] * tmpl[i];
-          sig_e += bp_signal[pos + i] * bp_signal[pos + i];
+    for (int t = 0; t < num_frames; ++t) {
+      float psum = 0;
+      for (int b = lo_bin; b <= hi_bin; ++b) {
+        // Harmonic estimate H: median across TIME at this bin
+        wbuf.clear();
+        for (int dt = -h_half; dt <= h_half; ++dt) {
+          int tt = t + dt;
+          if (tt < 0 || tt >= num_frames) continue;
+          wbuf.push_back(spec[tt][b]);
         }
-        float denom = std::sqrt(tmpl_energy * sig_e);
-        float c = (denom > 1e-12f) ? (dot / denom) : 0;
-        best_corr = std::max(best_corr, c);
+        float H = window_median(wbuf);
+
+        // Percussive estimate P: median across FREQUENCY at this frame
+        wbuf.clear();
+        for (int db = -p_half; db <= p_half; ++db) {
+          int bb = b + db;
+          if (bb < 0 || bb >= store_bins) continue;
+          wbuf.push_back(spec[t][bb]);
+        }
+        float P = window_median(wbuf);
+
+        // Wiener-style soft mask → keep only the percussive share of the bin
+        float denom = P * P + H * H;
+        float mask = (denom > 1e-12f) ? (P * P) / denom : 0.0f;
+        psum += mask * spec[t][b];
       }
-      correlations[slot] = best_corr;
+      envelope[t] = psum;
     }
 
-    // Combined score: correlation × normalized energy
-    float max_energy = *std::max_element(slot_energy.begin(), slot_energy.end());
-    std::vector<float> scores(total_eighths, 0);
-    for (int s = 0; s < total_eighths; ++s)
-      scores[s] = correlations[s] * (slot_energy[s] / max_energy);
-
-    // Otsu's method for threshold
-    float threshold = otsu_threshold(scores);
-
-    // Mark slots above threshold
-    m.kick_pattern.assign(total_eighths, 0);
+    // ── 6. Map envelope to eighth-note slots (peak within slot window) ──
+    std::vector<float> slot_energy(total_eighths, 0.0f);
     for (int slot = 0; slot < total_eighths; ++slot) {
-      if (scores[slot] > threshold)
-        m.kick_pattern[slot] = 1;
+      float t_start = m.first_beat + slot * eighth_sec;
+      float t_end = t_start + eighth_sec;
+      int f_start = std::max(0, static_cast<int>(t_start * sr / hop));
+      int f_end = std::min(num_frames - 1, static_cast<int>(t_end * sr / hop));
+      float peak = 0;
+      for (int f = f_start; f <= f_end; ++f) peak = std::max(peak, envelope[f]);
+      slot_energy[slot] = peak;
     }
+
+    // ── 7. Otsu threshold on per-slot percussive-low energy ──
+    float threshold = otsu_threshold(slot_energy);
+
+    // ── 8. Populate kick pattern ──
+    m.kick_pattern.assign(total_eighths, 0);
+    for (int slot = 0; slot < total_eighths; ++slot)
+      if (slot_energy[slot] > threshold) m.kick_pattern[slot] = 1;
   }
 
   /** @brief Otsu's method: find threshold maximizing between-class variance. */
