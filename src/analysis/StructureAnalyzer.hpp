@@ -100,7 +100,7 @@ class StructureAnalyzer {
     bool need_meta = m.artist.empty() || has_junk(m.title) || has_junk(m.remix) || has_junk(m.artist);
     bool need_mood = (m.valence == 0 && m.intensity == 0 && m.brightness == 0);
     bool need_bands = m.mid_energy.empty();
-    bool need_kick = m.kick_pattern.empty();
+    bool need_kick = m.kick_pattern.empty() || m.snare_pattern.empty() || m.bass_pattern.empty() || m.melody_pattern.empty() || m.hat_pattern.empty();
 
     if (had_json && !need_aubio && !need_key && !need_energy && !need_cues && !need_meta && !need_bd && !need_mood && !need_bands && !need_kick) {
       work_done = "up to date";
@@ -517,7 +517,6 @@ class StructureAnalyzer {
     normalize(m.high_energy);
   }
 
-  /** @brief Previously re-anchored first_beat on drop position.
   /** @brief Anchor first_beat on the kick drum using low-frequency onset detection.
    *  aubio detects beats on any transient (hi-hat, snare, bass). This corrects
    *  first_beat by finding the nearest kick onset, giving tight bass drum sync. */
@@ -653,20 +652,38 @@ class StructureAnalyzer {
     if (num_frames < 4) { m.kick_pattern.assign(total_eighths, 0); return; }
 
     float bin_hz = static_cast<float>(sr) / fft_size;
-    // Store bins up to ~600Hz: gives the vertical median enough frequency
-    // context while keeping the spectrogram tiny.
+    // Store only low bins (~600Hz) for the kick's HPSS median filtering — keeping
+    // this small is what makes the 2D median cheap. The snare/bass/melody bands are
+    // summed directly from the full spectrum during the STFT (no per-bin median).
     int store_bins = std::min(fft_size / 2, static_cast<int>(600.0f / bin_hz) + 1);
     int lo_bin = std::max(1, static_cast<int>(20.0f / bin_hz));
     int hi_bin = std::min(store_bins - 1, static_cast<int>(150.0f / bin_hz) + 1);
     if (hi_bin < lo_bin) { m.kick_pattern.assign(total_eighths, 0); return; }
+
+    int half_bins = fft_size / 2;
+    auto hz_bin = [&](float hz) { return std::min(half_bins - 1, std::max(1, (int)(hz / bin_hz))); };
+    // Snare "crack" noise: 1500-4500Hz, well above the kick. Bass: 40-250Hz
+    // (sustained tone, separated from the kick by a temporal median). Lead melody:
+    // 300-2500Hz sustained tonal content.
+    int snare_lo_bin = hz_bin(1500.0f), snare_hi_bin = hz_bin(4500.0f);
+    int bass_lo_bin = hz_bin(40.0f), bass_hi_bin = hz_bin(250.0f);
+    int mel_lo_bin = hz_bin(300.0f), mel_hi_bin = hz_bin(2500.0f);
+    // Hi-hats / shakers: bright broadband transients, 6-14kHz.
+    int hat_lo_bin = hz_bin(6000.0f), hat_hi_bin = hz_bin(14000.0f);
 
     // Hann window
     std::vector<float> hann(fft_size);
     for (int i = 0; i < fft_size; ++i)
       hann[i] = 0.5f * (1.0f - std::cos(2.0f * 3.14159265f * i / (fft_size - 1)));
 
-    // spectrogram[frame][bin] = magnitude
+    // spectrogram[frame][bin] = magnitude (low bins only, for kick HPSS)
     std::vector<std::vector<float>> spec(num_frames, std::vector<float>(store_bins, 0.0f));
+    // Per-frame band energy sums (computed from the full spectrum on the fly)
+    std::vector<float> snare_sum(num_frames, 0.0f);
+    std::vector<float> bass_sum(num_frames, 0.0f);
+    std::vector<float> mel_sum(num_frames, 0.0f);
+    std::vector<float> hat_sum(num_frames, 0.0f);
+
     std::vector<float> re(fft_size), im(fft_size);
     for (int t = 0; t < num_frames; ++t) {
       size_t base = static_cast<size_t>(t) * hop;
@@ -677,9 +694,19 @@ class StructureAnalyzer {
       fft(re, im);
       for (int b = 0; b < store_bins; ++b)
         spec[t][b] = std::sqrt(re[b] * re[b] + im[b] * im[b]);
+      // Band sums from the full spectrum
+      float sn = 0, bs = 0, ml = 0, ht = 0;
+      for (int b = snare_lo_bin; b <= snare_hi_bin; ++b) sn += std::sqrt(re[b] * re[b] + im[b] * im[b]);
+      for (int b = bass_lo_bin; b <= bass_hi_bin; ++b) bs += std::sqrt(re[b] * re[b] + im[b] * im[b]);
+      for (int b = mel_lo_bin; b <= mel_hi_bin; ++b) ml += std::sqrt(re[b] * re[b] + im[b] * im[b]);
+      for (int b = hat_lo_bin; b <= hat_hi_bin && b < half_bins; ++b) ht += std::sqrt(re[b] * re[b] + im[b] * im[b]);
+      snare_sum[t] = sn;
+      bass_sum[t] = bs;
+      mel_sum[t] = ml;
+      hat_sum[t] = ht;
     }
 
-    // ── 3+4+5. HPSS median filtering, soft mask, percussive-low envelope ──
+    // ── 3+4+5. HPSS median filtering, soft mask, percussive-low envelope (KICK) ──
     const int h_win = 17;        // horizontal (time) median window  → harmonic
     const int p_win = 17;        // vertical (frequency) median window → percussive
     const int h_half = h_win / 2;
@@ -689,39 +716,64 @@ class StructureAnalyzer {
     std::vector<float> wbuf;
     wbuf.reserve(std::max(h_win, p_win));
 
-    for (int t = 0; t < num_frames; ++t) {
-      float psum = 0;
-      for (int b = lo_bin; b <= hi_bin; ++b) {
-        // Harmonic estimate H: median across TIME at this bin
-        wbuf.clear();
-        for (int dt = -h_half; dt <= h_half; ++dt) {
-          int tt = t + dt;
-          if (tt < 0 || tt >= num_frames) continue;
-          wbuf.push_back(spec[tt][b]);
-        }
-        float H = window_median(wbuf);
-
-        // Percussive estimate P: median across FREQUENCY at this frame
-        wbuf.clear();
-        for (int db = -p_half; db <= p_half; ++db) {
-          int bb = b + db;
-          if (bb < 0 || bb >= store_bins) continue;
-          wbuf.push_back(spec[t][bb]);
-        }
-        float P = window_median(wbuf);
-
-        // Wiener-style soft mask → keep only the percussive share of the bin
-        float denom = P * P + H * H;
-        float mask = (denom > 1e-12f) ? (P * P) / denom : 0.0f;
-        psum += mask * spec[t][b];
+    // Percussive-masked magnitude for one bin at frame t (kick band only).
+    auto percussive_mag = [&](int t, int b) -> float {
+      wbuf.clear();
+      for (int dt = -h_half; dt <= h_half; ++dt) {
+        int tt = t + dt;
+        if (tt < 0 || tt >= num_frames) continue;
+        wbuf.push_back(spec[tt][b]);
       }
-      envelope[t] = psum;
+      float H = window_median(wbuf);
+      wbuf.clear();
+      for (int db = -p_half; db <= p_half; ++db) {
+        int bb = b + db;
+        if (bb < 0 || bb >= store_bins) continue;
+        wbuf.push_back(spec[t][bb]);
+      }
+      float P = window_median(wbuf);
+      float denom = P * P + H * H;
+      float mask = (denom > 1e-12f) ? (P * P) / denom : 0.0f;
+      return mask * spec[t][b];
+    };
+
+    for (int t = 0; t < num_frames; ++t) {
+      float ksum = 0;
+      for (int b = lo_bin; b <= hi_bin; ++b) ksum += percussive_mag(t, b);
+      envelope[t] = ksum;
     }
 
-    // Onset flux: positive rise of the percussive envelope.
+    // Onset flux: positive rise of the kick and snare band envelopes.
     std::vector<float> onset(num_frames, 0.0f);
-    for (int t = 1; t < num_frames; ++t)
+    std::vector<float> snare_onset_flux(num_frames, 0.0f);
+    std::vector<float> hat_onset_flux(num_frames, 0.0f);
+    for (int t = 1; t < num_frames; ++t) {
       onset[t] = std::max(0.0f, envelope[t] - envelope[t - 1]);
+      snare_onset_flux[t] = std::max(0.0f, snare_sum[t] - snare_sum[t - 1]);
+      hat_onset_flux[t] = std::max(0.0f, hat_sum[t] - hat_sum[t - 1]);
+    }
+
+    // Sustained level for bass/melody: temporal median over ~1 beat removes the
+    // brief kick transient, leaving the continuously-held tonal energy.
+    int med_win = std::max(5, (int)((60.0f / m.bpm) * sr / hop));  // ~1 beat in frames
+    int med_half = med_win / 2;
+    auto sustained = [&](const std::vector<float>& sig) {
+      std::vector<float> out(num_frames, 0.0f);
+      std::vector<float> w;
+      w.reserve(med_win);
+      for (int t = 0; t < num_frames; ++t) {
+        w.clear();
+        for (int dt = -med_half; dt <= med_half; ++dt) {
+          int tt = t + dt;
+          if (tt < 0 || tt >= num_frames) continue;
+          w.push_back(sig[tt]);
+        }
+        out[t] = window_median(w);
+      }
+      return out;
+    };
+    std::vector<float> bass_level = sustained(bass_sum);
+    std::vector<float> mel_level = sustained(mel_sum);
 
     // ── 6. Detect at BEAT (quarter-note) resolution ──
     // In 4-on-the-floor the kick is on every beat. A beat window (~234ms at
@@ -742,13 +794,29 @@ class StructureAnalyzer {
       beat_onset[b] = peak;
     }
 
-    // ── 7. Otsu threshold on per-beat onset ──
-    float threshold = otsu_threshold(beat_onset);
+    // ── 7. Adaptive local threshold ──
+    // A single global Otsu threshold misses softer intro/outro kicks because the
+    // loud drop sections dominate. Instead we threshold each beat against a LOCAL
+    // baseline (sliding window), so softer sections are judged on their own terms.
+    // A global noise floor (fraction of global Otsu) still rejects true silence.
+    float global_otsu = otsu_threshold(beat_onset);
+    float global_max = *std::max_element(beat_onset.begin(), beat_onset.end());
+    float noise_floor = std::max(global_otsu * 0.25f, global_max * 0.04f);
 
-    // Beat-level kick decision
+    const int win = 16;  // local window radius in beats (±4 bars)
     std::vector<uint8_t> beat_kick(total_beats, 0);
-    for (int b = 0; b < total_beats; ++b)
-      beat_kick[b] = (beat_onset[b] > threshold) ? 1 : 0;
+    for (int b = 0; b < total_beats; ++b) {
+      // Local max over the surrounding window
+      int lo = std::max(0, b - win);
+      int hi = std::min(total_beats - 1, b + win);
+      float local_max = 0;
+      for (int j = lo; j <= hi; ++j) local_max = std::max(local_max, beat_onset[j]);
+
+      // Kick if onset is a meaningful fraction of the local energy AND above the
+      // global noise floor. 0.30 catches steady kicks while ignoring ghost notes.
+      float local_thresh = std::max(local_max * 0.30f, noise_floor);
+      beat_kick[b] = (beat_onset[b] >= local_thresh) ? 1 : 0;
+    }
 
     // Morphological closing: fill single-beat gaps (kick doesn't drop for 1 beat
     // mid-section). If both neighbours kick but this beat doesn't, fill it.
@@ -764,6 +832,104 @@ class StructureAnalyzer {
       int e0 = b * 2;
       if (e0 < total_eighths) m.kick_pattern[e0] = 1;
       if (e0 + 1 < total_eighths) m.kick_pattern[e0 + 1] = 1;
+    }
+
+    // ── 9. Snare detection (backbeat, beats 2 & 4) ──
+    // Per-beat peak of the snare-band percussive onset flux.
+    std::vector<float> beat_snare(total_beats, 0.0f);
+    for (int b = 0; b < total_beats; ++b) {
+      float t_start = m.first_beat + b * beat_sec;
+      float t_end = t_start + beat_sec;
+      int f_start = std::max(0, static_cast<int>(t_start * sr / hop));
+      int f_end = std::min(num_frames - 1, static_cast<int>(t_end * sr / hop));
+      float peak = 0;
+      for (int f = f_start; f <= f_end; ++f) peak = std::max(peak, snare_onset_flux[f]);
+      beat_snare[b] = peak;
+    }
+
+    // Adaptive local threshold, same strategy as the kick.
+    float snare_otsu = otsu_threshold(beat_snare);
+    float snare_global_max = *std::max_element(beat_snare.begin(), beat_snare.end());
+    float snare_floor = std::max(snare_otsu * 0.40f, snare_global_max * 0.08f);
+
+    std::vector<uint8_t> beat_snare_hit(total_beats, 0);
+    for (int b = 0; b < total_beats; ++b) {
+      int lo = std::max(0, b - win);
+      int hi = std::min(total_beats - 1, b + win);
+      float local_max = 0;
+      for (int j = lo; j <= hi; ++j) local_max = std::max(local_max, beat_snare[j]);
+      // Higher fraction (0.45) than kick: snares are sparser, want strong hits only.
+      float local_thresh = std::max(local_max * 0.45f, snare_floor);
+      beat_snare_hit[b] = (beat_snare[b] >= local_thresh) ? 1 : 0;
+    }
+
+    // Populate snare pattern (expand each beat to its 2 eighth slots).
+    m.snare_pattern.assign(total_eighths, 0);
+    for (int b = 0; b < total_beats; ++b) {
+      if (!beat_snare_hit[b]) continue;
+      int e0 = b * 2;
+      if (e0 < total_eighths) m.snare_pattern[e0] = 1;
+      if (e0 + 1 < total_eighths) m.snare_pattern[e0 + 1] = 1;
+    }
+
+    // ── 10. Bass & melody presence (sustained, not onsets) ──
+    // Average the sustained (median-filtered) band level per beat, then mark a beat
+    // as "present" when its level clears an adaptive local threshold. This captures
+    // continuously-held basslines and melodic content rather than transients.
+    auto detect_presence = [&](const std::vector<float>& level, std::vector<uint8_t>& out_pat,
+                               float frac, float floor_frac) {
+      std::vector<float> beat_lvl(total_beats, 0.0f);
+      for (int b = 0; b < total_beats; ++b) {
+        float t_start = m.first_beat + b * beat_sec;
+        float t_end = t_start + beat_sec;
+        int f_start = std::max(0, static_cast<int>(t_start * sr / hop));
+        int f_end = std::min(num_frames - 1, static_cast<int>(t_end * sr / hop));
+        float sum = 0; int cnt = 0;
+        for (int f = f_start; f <= f_end; ++f) { sum += level[f]; cnt++; }
+        beat_lvl[b] = cnt > 0 ? sum / cnt : 0;
+      }
+      float gmax = *std::max_element(beat_lvl.begin(), beat_lvl.end());
+      float floor = gmax * floor_frac;
+      out_pat.assign(total_eighths, 0);
+      for (int b = 0; b < total_beats; ++b) {
+        int lo = std::max(0, b - win);
+        int hi = std::min(total_beats - 1, b + win);
+        float local_max = 0;
+        for (int j = lo; j <= hi; ++j) local_max = std::max(local_max, beat_lvl[j]);
+        float thresh = std::max(local_max * frac, floor);
+        if (beat_lvl[b] >= thresh) {
+          int e0 = b * 2;
+          if (e0 < total_eighths) out_pat[e0] = 1;
+          if (e0 + 1 < total_eighths) out_pat[e0 + 1] = 1;
+        }
+      }
+    };
+    detect_presence(bass_level, m.bass_pattern, 0.50f, 0.15f);
+    detect_presence(mel_level, m.melody_pattern, 0.50f, 0.15f);
+
+    // ── 11. Hi-hat detection at EIGHTH-note resolution (hats sit on offbeats) ──
+    float eighth_sec2 = beat_sec / 2.0f;
+    std::vector<float> eighth_hat(total_eighths, 0.0f);
+    for (int e = 0; e < total_eighths; ++e) {
+      float t_start = m.first_beat + e * eighth_sec2;
+      float t_end = t_start + eighth_sec2;
+      int f_start = std::max(0, static_cast<int>(t_start * sr / hop));
+      int f_end = std::min(num_frames - 1, static_cast<int>(t_end * sr / hop));
+      float peak = 0;
+      for (int f = f_start; f <= f_end; ++f) peak = std::max(peak, hat_onset_flux[f]);
+      eighth_hat[e] = peak;
+    }
+    float hat_gmax = eighth_hat.empty() ? 0 : *std::max_element(eighth_hat.begin(), eighth_hat.end());
+    float hat_floor = hat_gmax * 0.10f;
+    const int hwin = 32;  // local window radius in eighths
+    m.hat_pattern.assign(total_eighths, 0);
+    for (int e = 0; e < total_eighths; ++e) {
+      int lo = std::max(0, e - hwin);
+      int hi = std::min(total_eighths - 1, e + hwin);
+      float local_max = 0;
+      for (int j = lo; j <= hi; ++j) local_max = std::max(local_max, eighth_hat[j]);
+      float thresh = std::max(local_max * 0.35f, hat_floor);
+      m.hat_pattern[e] = (eighth_hat[e] >= thresh) ? 1 : 0;
     }
   }
 

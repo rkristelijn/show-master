@@ -1,10 +1,12 @@
 // Show-Master — Autonomous DJ System
 // Usage: show-master scan [dir]         — analyze all mp3s, write .json sidecars
+//        show-master rescan [file]      — force full re-analysis, backup old .json
 //        show-master list [dir]         — show library table
 //        show-master dupes [dir]        — find duplicates
 //        show-master play [dir] [--bpm N] — mix with plan
 //        show-master [dir] [--bpm N]    — auto scan + play
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -47,6 +49,57 @@ static std::vector<show_master::TrackMeta> load_library(const std::string& dir) 
     if (show_master::TrackMetaJson::read(t.path, m)) tracks.push_back(m);
   }
   return tracks;
+}
+
+// ── rescan ─────────────────────────────────────────────────────────────────────
+
+static int cmd_rescan(const std::string& path) {
+  // Find the mp3 file matching the query (substring match)
+  auto parent = path.substr(0, path.rfind('/'));
+  if (parent.empty()) parent = ".";
+  auto tracks = show_master::DirectoryScanner::find_files(parent);
+
+  std::string mp3_path;
+  for (auto& t : tracks) {
+    if (t.path == path || t.path.find(path) != std::string::npos) {
+      mp3_path = t.path;
+      break;
+    }
+  }
+  if (mp3_path.empty()) {
+    // Try substring match on filename
+    for (auto& t : tracks) {
+      auto slash = t.path.rfind('/');
+      auto name = (slash != std::string::npos) ? t.path.substr(slash + 1) : t.path;
+      if (name.find(path) != std::string::npos || path.find(name) != std::string::npos) {
+        mp3_path = t.path;
+        break;
+      }
+    }
+  }
+  if (mp3_path.empty()) {
+    std::cerr << "Track not found: " << path << "\n";
+    return 1;
+  }
+
+  std::string json_path = mp3_path + ".json";
+  std::string bak_path = json_path + ".bak";
+
+  // Backup existing JSON
+  if (std::rename(json_path.c_str(), bak_path.c_str()) == 0)
+    std::cout << "Backed up → " << bak_path << "\n";
+
+  // Full re-analysis
+  std::cout << "Analyzing: " << mp3_path << "\n";
+  auto t0 = std::chrono::steady_clock::now();
+  auto meta = show_master::StructureAnalyzer::analyze(mp3_path);
+  show_master::TrackMetaJson::write(meta);
+  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  std::cout << "✓ " << meta.bpm << " BPM " << meta.key
+            << " | cues: " << meta.cues.size()
+            << " | " << ms << "ms\n";
+  return 0;
 }
 
 // ── scan ──────────────────────────────────────────────────────────────────────
@@ -192,6 +245,193 @@ struct RawTerminal {
     return c;
   }
 };
+
+// ── play single ───────────────────────────────────────────────────────────────
+
+static int cmd_play_single(const std::string& path) {
+  // Load track metadata
+  show_master::TrackMeta m;
+  if (!show_master::TrackMetaJson::read(path, m)) {
+    std::cerr << "No analysis found. Run: show-master rescan \"" << path << "\"\n";
+    return 1;
+  }
+
+  show_master::MiniAudioEngine engine;
+  if (!engine.init()) return 1;
+  signal(SIGINT, signal_handler);
+
+  RawTerminal term;
+  term.enable();
+  printf("\033[2J\033[H");  // clear screen
+
+  float beat_sec = 60.0f / m.bpm;
+  float bar_sec = beat_sec * 4.0f;
+  float phrase_sec = bar_sec * 8.0f;
+
+  engine.load_deck_a(m.path, 1.0f, m.first_beat);
+  engine.set_crossfade(0.0f);
+
+  printf("\033[?25l");  // hide cursor
+  std::cout << "Playing: " << m.artist << " - " << m.title << "  " << m.bpm << " BPM " << m.key << "\n";
+  std::cout << "Controls: [↑/↓]phrase  [q]uit  Ctrl+C=quit\n\n";
+
+  int vis_lines_ = 0;
+  std::string last_frame_;
+
+  while (running && engine.is_playing()) {
+    char key = term.poll();
+    if (key == 'q' || key == 'Q') break;
+    if (key == RawTerminal::KEY_DOWN) {
+      auto* d = engine.raw_deck_a();
+      if (d) d->seek_to(d->position_sec() + phrase_sec);
+    } else if (key == RawTerminal::KEY_UP) {
+      auto* d = engine.raw_deck_a();
+      if (d) {
+        float t = d->position_sec() - phrase_sec;
+        if (t >= m.first_beat) d->seek_to(t);
+      }
+    }
+
+    // Beat visualizer (double-buffered to prevent flicker)
+    auto* deck = engine.raw_deck_a();
+    if (deck && deck->is_playing()) {
+      float pos = deck->position_sec();
+      float end = m.mix_out > 0 ? m.mix_out : m.duration_sec;
+      int total_phr = std::max(1, (int)((end - m.first_beat) / phrase_sec));
+      int cur_phr = std::clamp((int)((pos - m.first_beat) / phrase_sec), 0, total_phr - 1);
+      float phrase_start = m.first_beat + cur_phr * phrase_sec;
+      float sixteenth_sec = beat_sec / 4.0f;
+      int playhead_cell = std::clamp((int)((pos - phrase_start) / sixteenth_sec), 0, 127);
+
+      // Per-eighth hit lookup. phrase = 64 eighths; eighth-in-phrase = beat*2 + half.
+      auto e_hit = [](const std::vector<uint8_t>& pat, int ph, int e) -> bool {
+        int ei = ph * 64 + e;
+        return ei >= 0 && ei < (int)pat.size() && pat[ei];
+      };
+      auto beat_hit = [&](const std::vector<uint8_t>& pat, int ph, int beat) {
+        return e_hit(pat, ph, beat * 2) || e_hit(pat, ph, beat * 2 + 1);
+      };
+
+      auto section_at = [&](float t) -> char {
+        std::string sec;
+        for (auto& c : m.cues)
+          if (t >= c.pos) sec = c.type;
+        if (sec == "drop") return 'D';
+        if (sec == "breakdown") return 'B';
+        if (sec == "outro_start") return 'O';
+        return ' ';
+      };
+
+      // Build frame body into buffer (content only, no positioning codes)
+      std::string frame;
+      frame.reserve(total_phr * 640);
+
+      char hdr[360];
+      std::snprintf(hdr, sizeof(hdr),
+                    "\033[K \033[32m▶\033[0m %s  phr %d/%d  %s %.1f BPM\n"
+                    "\033[K    \033[97m●\033[0mkick \033[1;36m◆\033[0msnare \033[90mʼ\033[0mhat "
+                    "\033[33m▬\033[0mbass \033[32m~\033[0mlead   (4 cells = 1 beat)\n",
+                    m.title.c_str(), cur_phr + 1, total_phr, m.key.c_str(), m.bpm);
+      frame += hdr;
+      int total_lines = 2;
+
+      // Respect terminal height so the view never scrolls (which would lose the
+      // fixed animation). Each phrase = 2 lines. Show a window of phrases around the
+      // current one — biased to reveal what's COMING so a DJ can anticipate.
+      winsize ws{};
+      int term_rows = 40;
+      if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) term_rows = ws.ws_row;
+      int avail = std::max(2, term_rows - 3);  // minus the 2 header lines + 1 safety
+      int phrases_visible = std::max(1, avail / 2);
+      int back = std::min(2, phrases_visible / 3);
+      int win_start = std::clamp(cur_phr - back, 0, std::max(0, total_phr - phrases_visible));
+      int win_end = std::min(total_phr, win_start + phrases_visible);
+
+      // Render one lane for phrase p, 4 cells per beat = 128 cells.
+      // lane 0 = drums (kick/snare on the beat, hats on the offbeat sub-cell),
+      // lane 1 = tonal (bass/melody drawn as a sustained bar).
+      auto render_lane = [&](int p, int lane, const char* label, bool drop_start, bool past) {
+        char lbl[24];
+        std::snprintf(lbl, sizeof(lbl), "\033[K %2d%s ", p, label);
+        frame += lbl;
+
+        for (int c = 0; c < 128; ++c) {
+          int beat = c / 4, sub = c % 4;
+          if (p == cur_phr && c == playhead_cell) {
+            bool on_beat = (sub == 0);
+            frame += on_beat ? "\033[1;97m█\033[0m" : "\033[1;93m█\033[0m";
+            continue;
+          }
+
+          if (lane == 0) {
+            if (sub == 0) {  // downbeat: kick / snare / drop
+              if (beat == 0 && drop_start) {
+                frame += past ? "\033[2mD\033[0m" : "\033[1;31mD\033[0m";
+              } else if (beat_hit(m.snare_pattern, p, beat)) {
+                frame += past ? "\033[2m◆\033[0m" : "\033[1;36m◆\033[0m";
+              } else if (beat_hit(m.kick_pattern, p, beat)) {
+                frame += past ? "\033[2m●\033[0m" : "\033[97m●\033[0m";
+              } else {
+                frame += "\033[2m·\033[0m";
+              }
+            } else if (sub == 2 && e_hit(m.hat_pattern, p, beat * 2 + 1)) {  // offbeat hat
+              frame += past ? "\033[2mʼ\033[0m" : "\033[90mʼ\033[0m";
+            } else {
+              frame += "\033[2m·\033[0m";
+            }
+          } else {  // tonal lane: sustained bar across the beat
+            bool bs = beat_hit(m.bass_pattern, p, beat);
+            bool ml = beat_hit(m.melody_pattern, p, beat);
+            if (bs && ml) {
+              frame += past ? "\033[2m≈\033[0m" : "\033[1;32m≈\033[0m";
+            } else if (bs) {
+              frame += past ? "\033[2m▬\033[0m" : "\033[33m▬\033[0m";
+            } else if (ml) {
+              frame += past ? "\033[2m~\033[0m" : "\033[32m~\033[0m";
+            } else {
+              frame += "\033[2m·\033[0m";
+            }
+          }
+        }
+        frame += "\n";
+        total_lines++;
+      };
+
+      for (int p = win_start; p < win_end; ++p) {
+        float phrase_time = m.first_beat + p * 8 * bar_sec;
+        char sec = section_at(phrase_time);
+        float prev_time = m.first_beat + (p - 1) * 8 * bar_sec;
+        bool drop_start = (sec == 'D') && (p == 0 || section_at(prev_time) != 'D');
+        bool past = (p < cur_phr);
+
+        render_lane(p, 0, "d", drop_start, past);  // drums
+        render_lane(p, 1, " ", false, past);        // tonal (bass/melody)
+      }
+
+      for (int i = total_lines; i < vis_lines_; ++i) frame += "\033[K\n";
+      vis_lines_ = total_lines;
+      frame += "\033[?2026l";  // end synchronized output
+
+      // Only repaint when the visible content actually changed. The playhead
+      // moves once per beat (~470ms), so most 10ms ticks are identical — skipping
+      // them eliminates flicker and CPU churn.
+      if (frame != last_frame_) {
+        last_frame_ = frame;
+        std::string out = "\033[?2026h\033[3H" + frame;
+        fwrite(out.c_str(), 1, out.size(), stdout);
+        fflush(stdout);
+      }
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  term.disable();
+  engine.shutdown();
+  printf("\033[?25h");  // show cursor
+  printf("\n--- Done ---\n");
+  return 0;
+}
 
 // ── play ──────────────────────────────────────────────────────────────────────
 
@@ -799,6 +1039,10 @@ int main(int argc, char* argv[]) {
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "scan"))
       cmd = "scan";
+    else if (!std::strcmp(argv[i], "rescan"))
+      cmd = "rescan";
+    else if (!std::strcmp(argv[i], "play-single") || !std::strcmp(argv[i], "solo"))
+      cmd = "play-single";
     else if (!std::strcmp(argv[i], "play"))
       cmd = "play";
     else if (!std::strcmp(argv[i], "list"))
@@ -822,6 +1066,8 @@ int main(int argc, char* argv[]) {
   }
 
   if (cmd == "scan") return cmd_scan(dir);
+  if (cmd == "rescan") return cmd_rescan(dir);
+  if (cmd == "play-single") return cmd_play_single(dir);
   if (cmd == "list") return cmd_list(dir);
   if (cmd == "dupes") return cmd_dupes(dir);
   if (cmd == "cue") return show_master::CueEditor::run(dir);

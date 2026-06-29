@@ -93,6 +93,34 @@ class TrackMetaJson {
     }
     f << "],\n";
 
+    f << "  \"snare_pattern\": [";
+    for (size_t i = 0; i < m.snare_pattern.size(); ++i) {
+      if (i) f << ", ";
+      f << (int)m.snare_pattern[i];
+    }
+    f << "],\n";
+
+    f << "  \"bass_pattern\": [";
+    for (size_t i = 0; i < m.bass_pattern.size(); ++i) {
+      if (i) f << ", ";
+      f << (int)m.bass_pattern[i];
+    }
+    f << "],\n";
+
+    f << "  \"melody_pattern\": [";
+    for (size_t i = 0; i < m.melody_pattern.size(); ++i) {
+      if (i) f << ", ";
+      f << (int)m.melody_pattern[i];
+    }
+    f << "],\n";
+
+    f << "  \"hat_pattern\": [";
+    for (size_t i = 0; i < m.hat_pattern.size(); ++i) {
+      if (i) f << ", ";
+      f << (int)m.hat_pattern[i];
+    }
+    f << "],\n";
+
     f << std::setprecision(4);
     f << "  \"valence\": " << m.valence << ",\n";
     f << "  \"intensity\": " << m.intensity << ",\n";
@@ -212,6 +240,23 @@ class TrackMetaJson {
     auto kp_floats = parse_float_array(get_array(content, "kick_pattern"));
     m.kick_pattern.resize(kp_floats.size());
     for (size_t i = 0; i < kp_floats.size(); ++i) m.kick_pattern[i] = (uint8_t)kp_floats[i];
+
+    // Load snare_pattern as uint8_t array
+    auto sp_floats = parse_float_array(get_array(content, "snare_pattern"));
+    m.snare_pattern.resize(sp_floats.size());
+    for (size_t i = 0; i < sp_floats.size(); ++i) m.snare_pattern[i] = (uint8_t)sp_floats[i];
+
+    auto bp_floats = parse_float_array(get_array(content, "bass_pattern"));
+    m.bass_pattern.resize(bp_floats.size());
+    for (size_t i = 0; i < bp_floats.size(); ++i) m.bass_pattern[i] = (uint8_t)bp_floats[i];
+
+    auto mp_floats = parse_float_array(get_array(content, "melody_pattern"));
+    m.melody_pattern.resize(mp_floats.size());
+    for (size_t i = 0; i < mp_floats.size(); ++i) m.melody_pattern[i] = (uint8_t)mp_floats[i];
+
+    auto hp_floats = parse_float_array(get_array(content, "hat_pattern"));
+    m.hat_pattern.resize(hp_floats.size());
+    for (size_t i = 0; i < hp_floats.size(); ++i) m.hat_pattern[i] = (uint8_t)hp_floats[i];
 
     return true;
   }
