@@ -77,8 +77,16 @@ struct TuiState {
   std::vector<Cue> cues;
 };
 
+enum class ViewMode { Deck, Phrase };
+
 class TuiRenderer {
  public:
+  ViewMode view_mode = ViewMode::Deck;
+
+  void toggle_view() {
+    view_mode = (view_mode == ViewMode::Deck) ? ViewMode::Phrase : ViewMode::Deck;
+  }
+
   void parse_event(const std::string& line) {
     auto type = jstr(line, "type");
     if (type == "mix_plan") parse_plan(line);
@@ -86,6 +94,7 @@ class TuiRenderer {
   }
 
   void render() {
+    if (view_mode == ViewMode::Phrase) { render_phrase_view(); return; }
     int w = term_width();
     int hw = (w - 3) / 2;
     printf("\033[H\033[J");
@@ -155,8 +164,122 @@ class TuiRenderer {
     fflush(stdout);
   }
 
+  void render_phrase_view() {
+    int w = term_width();
+    printf("\033[H\033[J");
+
+    // Header
+    printf("\033[1;36m Show-Master \033[0;2m[v]=deck view\033[0m  %d/%d  \033[%sm%s\033[0m\n",
+           st_.step + 1, st_.total_steps,
+           st_.mode == "mixing" ? "33" : "32", st_.mode.c_str());
+    hline(w);
+
+    render_phrase_deck(st_.deck_a, "A");
+    hline(w);
+    render_phrase_deck(st_.deck_b, "B");
+    hline(w);
+
+    // Transition
+    if (st_.transition.active) {
+      printf(" \033[1;33m>> %s\033[0m  phr %d/%d\n",
+             st_.transition.name.c_str(), st_.transition.phrase, st_.transition.total_phrases);
+    }
+
+    // Compact queue
+    printf(" \033[1mNext:\033[0m ");
+    if (st_.step + 1 < (int)st_.plan.size()) {
+      auto& n = st_.plan[st_.step + 1];
+      printf("%s - %s  %.0f BPM  %s", n.artist.c_str(), n.title.c_str(), n.play_bpm, n.key.c_str());
+    }
+    printf("\n");
+    fflush(stdout);
+  }
+
  private:
   TuiState st_;
+
+  void render_phrase_deck(const DeckState& d, const char* label) {
+    if (d.artist.empty()) { printf(" \033[2m[%s] standby\033[0m\n", label); return; }
+
+    float bar_dur = d.bpm > 0 ? 240.0f / d.bpm : 2.0f;
+    float phrase_dur = bar_dur * 8;
+    int total_phrases = d.mix_out > 0 ? (int)((d.mix_out - d.mix_in) / phrase_dur) : (int)(d.duration / phrase_dur);
+    int cur_phrase = d.position > 0 ? (int)((d.position - d.mix_in) / phrase_dur) : 0;
+    if (cur_phrase < 0) cur_phrase = 0;
+    int remaining = total_phrases - cur_phrase;
+
+    // Current section + phrases to next section
+    std::string cur_sec = section_at(d.position, st_.cues);
+    std::string next_sec;
+    int phrases_to_next = 0;
+    for (auto& c : st_.cues) {
+      if (c.pos > d.position) {
+        next_sec = c.type;
+        phrases_to_next = (int)((c.pos - d.position) / phrase_dur);
+        break;
+      }
+    }
+
+    // Row 0: track + counts
+    const char* scol = section_color(cur_sec);
+    printf(" \033[1m[%s]\033[0m %s - %s  %s  %.0f BPM\n", label,
+           d.artist.c_str(), d.title.c_str(), d.key.c_str(), d.bpm);
+
+    // Row 1: phrase position + lookahead
+    printf("     \033[%sm%s\033[0m  phr \033[1m%d\033[0m/%d  ←%d left",
+           scol, cur_sec.c_str(), cur_phrase + 1, total_phrases, remaining);
+    if (!next_sec.empty() && phrases_to_next > 0)
+      printf("  ←%d to %s", phrases_to_next, next_sec.c_str());
+    printf("\n");
+
+    // Beat position in current phrase
+    int beat = st_.beat;  // 0-31
+
+    // Layer symbols based on section
+    struct Layer { const char* name; char on; char off; bool active; };
+    bool has_kick = (cur_sec == "drop" || cur_sec == "buildup" || cur_sec == "outro");
+    bool has_perc = (cur_sec == "drop" || cur_sec == "buildup");
+    bool has_bass = (cur_sec == "drop" || cur_sec == "outro");
+    bool has_melo = (cur_sec != "outro");
+    bool has_vox  = (cur_sec == "buildup" || cur_sec == "breakdown");
+
+    Layer layers[] = {
+      {"KICK", 'X', ' ', has_kick},
+      {"PERC", 'o', ' ', has_perc},
+      {"BASS", '=', ' ', has_bass},
+      {"MELO", '~', ' ', has_melo},
+      {" VOX", '*', ' ', has_vox},
+    };
+
+    for (auto& ly : layers) {
+      printf("     \033[2m%s\033[0m ", ly.name);
+      for (int i = 0; i < 32; ++i) {
+        bool is_cur = (i == beat);
+        bool is_downbeat = (i % 4 == 0);
+        char sym;
+        if (ly.active) {
+          if (std::string(ly.name) == "KICK" || std::string(ly.name) == " VOX")
+            sym = is_downbeat ? ly.on : ly.off;
+          else if (std::string(ly.name) == "PERC")
+            sym = (!is_downbeat && (i % 2 == 0)) ? ly.on : ly.off;
+          else
+            sym = ly.on;
+        } else {
+          sym = ly.off;
+        }
+
+        if (is_cur)
+          printf("\033[1;7m%c\033[0m", sym == ' ' ? '.' : sym);
+        else if (sym == ' ')
+          printf("\033[2m.\033[0m");
+        else
+          printf("\033[%sm%c\033[0m", scol, sym);
+
+        if (i % 4 == 3 && i < 31) printf("\033[2m|\033[0m");
+      }
+      printf("\n");
+    }
+  }
   std::string empty_;
 
   static int term_width() { struct winsize ws; return ioctl(0, TIOCGWINSZ, &ws) == 0 ? ws.ws_col : 80; }

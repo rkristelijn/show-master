@@ -2,6 +2,7 @@
 show-master
 show-master-tui
 test_bin
+test_phrase
 *.o
 *.gcda
 *.gcno

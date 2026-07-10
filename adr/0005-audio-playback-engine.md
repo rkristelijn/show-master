@@ -50,7 +50,7 @@ Phase 1 used macOS `afplay` for playback — one track at a time, no mixing, no 
 
 ## Architecture
 
-```
+```text
 ┌─────────────┐    ┌─────────────────────┐    ┌──────────────┐
 │   minimp3   │───▶│ Signalsmith Stretch  │───▶│   miniaudio  │───▶ Speakers
 │  (decode)   │    │ (time-stretch/pitch) │    │ (mix/output) │

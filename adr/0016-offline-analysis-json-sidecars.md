@@ -19,7 +19,7 @@ Audio analysis (BPM detection, key detection, energy profiling) is CPU-intensive
 
 Each `track.mp3` gets a `track.mp3.json` alongside it:
 
-```
+```text
 music/
 ├── Artist - Title.mp3
 └── Artist - Title.mp3.json
@@ -44,6 +44,7 @@ All time values are in seconds with microsecond precision (6 decimal places).
 ### Incremental scanning
 
 On rescan, existing JSON is read first. Only missing fields are computed:
+
 - Has BPM but no key? → only run libkeyfinder
 - Has everything but no artist? → only parse ID3/filename
 - All fields present? → "up to date", skip (0ms)

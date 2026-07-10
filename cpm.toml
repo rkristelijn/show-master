@@ -3,17 +3,16 @@ name = "show-master"
 version = "0.1.0"
 lang = "cpp"
 build = make
-config-dir = ".config"
 cflags = "-std=c++20 -I vendor -I vendor/signalsmith-stretch -I /opt/homebrew/include"
 ldflags = "-framework CoreAudio -framework AudioToolbox -framework CoreFoundation -lpthread -L/opt/homebrew/lib -lkeyfinder"
 
 [tools]
 llvm = "19"
-cppcheck = "2.13"
-cloc = "2.02"
+cppcheck = "2.20"
+cloc = "2.08"
 pmccabe = "2.8"
-gitleaks = "8.18.2"
-rumdl = "0.1.73"
+gitleaks = "8.30.1"
+rumdl = "0.1.87"
 
 [checks]
 code-cpp-syntax-format = true
@@ -21,16 +20,19 @@ code-yaml-syntax-format = false
 docs-markdown-syntax-format = true
 code-scripts-syntax-format = false
 code-cpp-syntax-lint = true
-code-cpp-quality-lint = false
+code-cpp-quality-lint = true
 code-scripts-syntax-lint = false
 configuration-makefile-policy-validate = true
 code-cpp-complexity-measure = true
 code-cpp-comment-measure = true
 docs-cpp-syntax-validate = false
-code-generic-vulnerability-scan = false
+code-generic-vulnerability-scan = true
 code-generic-secrets-scan = true
 
 [checks.code-cpp-syntax-lint]
+warn-only = true
+
+[checks.code-cpp-quality-lint]
 warn-only = true
 
 [checks.code-cpp-complexity-measure]
@@ -40,9 +42,9 @@ threshold = 10
 threshold = 20
 
 [hooks]
-pre-commit = false
+pre-commit = true
 pre-push = false
-commit-msg = false
+commit-msg = true
 
 [binaries]
 show-master-tui = "src/tui_main.cpp"

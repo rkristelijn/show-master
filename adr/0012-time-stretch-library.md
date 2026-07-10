@@ -11,18 +11,21 @@ DJ mixing requires tempo adjustment without pitch change. When matching a 128 BP
 ## Considered Options
 
 ### 1. Rubber Band Library
+
 - **Quality**: Highest — R3 engine excellent for music.
 - **License**: GPL-2.0+ or commercial (paid).
 - **API**: C++ classes, C bindings, real-time mode available.
 - **Verdict**: Best quality but GPL forces the entire project to be GPL, or requires a commercial license.
 
 ### 2. SoundTouch
+
 - **Quality**: Good, ~100ms latency, some artifacts on extreme ratios.
 - **License**: LGPL-2.1 (dynamic linking OK for proprietary use).
 - **API**: Simple C++ class.
 - **Verdict**: Proven but older design, LGPL adds linking constraints.
 
 ### 3. Signalsmith Stretch
+
 - **Quality**: Good — claims faster than librosa phase vocoder with higher perceived quality.
 - **License**: **MIT** — fully permissive.
 - **API**: Modern header-only C++, `process()` with `splitComputation()` for real-time.

@@ -22,7 +22,8 @@ A mix follows a narrative arc with 4 phases:
 | Cool-down | 80-100% | 0.6-0.3 | Wind down, emotional tracks |
 
 The target energy at position `p` (0.0-1.0) follows a curve:
-```
+
+```text
 energy(p) = sin(p * π) * 0.5 + 0.3    // peaks at 0.8 in the middle
 ```
 
@@ -61,7 +62,8 @@ For each slot in the mix:
 ### Track Energy Score
 
 Computed from the analysis energy profile:
-```
+
+```text
 track_energy = mean(energy_profile)    // average RMS energy across all bars
 ```
 
@@ -70,6 +72,7 @@ This is already available in the JSON sidecar.
 ### Transition Selection
 
 Instead of random, match transition type to context:
+
 - Energy increasing → bass_swap or filter_sweep (punchy)
 - Energy stable → eq_fade (smooth)
 - Energy decreasing → long_blend (gradual)

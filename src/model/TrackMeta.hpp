@@ -43,6 +43,22 @@ struct TrackMeta {
   std::vector<float> mid_energy;   // 200-4kHz per bar (melody/vocal/synth)
   std::vector<float> high_energy;  // 4k-16kHz per bar (hihats/cymbals/air)
 
+  // Kick pattern: 1 = kick onset detected, 0 = no kick. Per eighth note from first_beat.
+  std::vector<uint8_t> kick_pattern;
+
+  // Snare/clap pattern: 1 = snare onset detected, 0 = none. Per eighth note from first_beat.
+  // Typically on the backbeat (beats 2 and 4).
+  std::vector<uint8_t> snare_pattern;
+
+  // Bassline presence: 1 = sustained bass note playing. Per eighth note from first_beat.
+  std::vector<uint8_t> bass_pattern;
+
+  // Lead melody presence: 1 = sustained melodic/tonal content. Per eighth note from first_beat.
+  std::vector<uint8_t> melody_pattern;
+
+  // Hi-hat / shaker pattern: 1 = bright transient. Per eighth note from first_beat.
+  std::vector<uint8_t> hat_pattern;
+
   // Mood analysis (computed from spectral features + key mode)
   float valence = 0;    // −1 (dark/melancholic) to +1 (bright/uplifting)
   float intensity = 0;  // −1 (ambient/chill) to +1 (driving/hard)

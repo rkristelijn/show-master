@@ -11,6 +11,7 @@ DJ transitions are not just crossfades — they involve EQ manipulation, timing,
 ## Decision
 
 Each transition is a **struct** with:
+
 - Name and duration (in bars)
 - Start and end EQ states for both outgoing (A) and incoming (B) decks
 - Linear interpolation between states during playback
@@ -36,7 +37,8 @@ struct EqState {
 ### Interpolation
 
 At progress `p` (0.0 → 1.0):
-```
+
+```text
 eq_a = lerp(a_start, a_end, p)
 eq_b = lerp(b_start, b_end, p)
 ```
